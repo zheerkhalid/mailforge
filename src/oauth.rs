@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The program's name as shown to users (browser page, User-Agent).
-pub const APP_NAME: &str = "LetterForge";
+pub const APP_NAME: &str = "MailForge";
 
 /// How long [`sign_in`] waits for the user to finish in the browser.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);

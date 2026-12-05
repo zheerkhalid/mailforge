@@ -5,7 +5,9 @@
 pub mod account;
 pub mod autoconfig;
 pub mod backup;
+pub mod carddav;
 pub mod html;
+pub mod ics;
 pub mod imap;
 pub mod import;
 pub mod mime;
@@ -15,5 +17,3 @@ pub mod store;
 pub mod sys;
 pub mod util;
 pub mod vcard;
-pub mod carddav;
-pub mod ics;

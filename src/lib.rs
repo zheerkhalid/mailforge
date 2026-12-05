@@ -12,6 +12,7 @@ pub mod imap;
 pub mod import;
 pub mod mime;
 pub mod oauth;
+pub mod pgp;
 pub mod search;
 pub mod store;
 pub mod sys;

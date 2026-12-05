@@ -4,3 +4,6 @@
 //! parses the command line and opens the window.
 pub mod sys;
 pub mod util;
+pub mod vcard;
+pub mod carddav;
+pub mod ics;

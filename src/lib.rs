@@ -14,3 +14,6 @@ pub mod search;
 pub mod store;
 pub mod sys;
 pub mod util;
+pub mod vcard;
+pub mod carddav;
+pub mod ics;

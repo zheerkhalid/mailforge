@@ -1,0 +1,106 @@
+[package]
+name = "letterforge"
+version = "1.0.0"
+edition = "2021"
+description = "A private, local-first email client for Windows: IMAP, SMTP, OpenPGP and proper right-to-left text"
+authors = ["Zheer Khalid (https://zheer.dev)"]
+homepage = "https://zheer.dev"
+repository = "https://github.com/zheerkhalid/letterforge"
+license = "MIT"
+
+[lib]
+name = "letterforge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "LetterForge"
+path = "src/main.rs"
+# All tests live in the library and in tests/.
+test = false
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = { version = "0.15", default-features = false }
+
+# Storage: one SQLite database (WAL, FTS5) next to immutable .eml files.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Mail formats and protocols.
+mail-parser = "0.11"
+mail-builder = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "hostname"] }
+native-tls = "0.2"
+ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+quick-xml = "0.37"
+
+# HTML: allow-list sanitiser and a DOM for the native renderer.
+ammonia = "4"
+html5ever = "*"
+markup5ever_rcdom = "*"
+url = "2"
+
+# Crypto.
+pgp = "0.14"
+rand = "0.8"
+sha2 = "0.10"
+sha1 = "0.10"
+base64 = "0.22"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "std"] }
+getrandom = "0.2"
+
+zip = { version = "2", default-features = false, features = ["deflate"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+
+# WebView2 for message bodies and the formatted composer.
+webview2-com = "0.33"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "implement",
+    "Data_Xml_Dom",
+    "Foundation",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_Dns",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WinRT",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+tiny-skia = "0.11"
+embed-resource = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

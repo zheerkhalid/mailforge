@@ -677,11 +677,9 @@ impl App {
                     if s.encrypted {
                         widgets::badge(ui, &Icon::LOCK.with("Encrypted"), p.info);
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(crate::util::long_date(s.date, offset)).color(p.faint).font(regular(12.5)));
-                    });
                 });
-                let to_line = if cc.is_empty() { format!("To: {to}") } else { format!("To: {to}   Cc: {cc}") };
+                let when = crate::util::long_date(s.date, offset);
+                let to_line = if cc.is_empty() { format!("{when}  ·  To: {to}") } else { format!("{when}  ·  To: {to}   Cc: {cc}") };
                 if super::bidi::needs_native(&to_line) {
                     super::bidi::label(ui, &crate::util::ellipsize(&to_line, 300), 12.5, false, p.muted);
                 } else {
@@ -960,6 +958,10 @@ impl App {
                 let blocks = sh.blocks.clone();
                 for b in &blocks {
                     let size = 14.5 * zoom;
+                    if matches!(b.kind, BlockKind::Paragraph) && b.text().trim().is_empty() {
+                        ui.add_space(6.0);
+                        continue;
+                    }
                     let indent = b.quote as f32 * 12.0 + b.indent as f32 * 16.0;
                     let rtl = b.rtl.unwrap_or_else(|| crate::util::starts_rtl(&b.text()));
                     ui.horizontal(|ui| {

@@ -257,7 +257,7 @@ impl Icon {
     pub const REFRESH: Icon = Icon("\u{E72C}");
     pub const APPS: Icon = Icon("\u{E71D}");
     pub const SHOP: Icon = Icon("\u{E719}");
-    pub const FOLDER: Icon = Icon("\u{E8B7}");
+    pub const FOLDER: Icon = Icon("\u{F12B}");
     pub const FOLDER_OPEN: Icon = Icon("\u{E838}");
     pub const HISTORY: Icon = Icon("\u{E81C}");
     pub const WARNING: Icon = Icon("\u{E7BA}");
@@ -309,14 +309,14 @@ impl Icon {
     pub const PAGE: Icon = Icon("\u{E7C3}");
     pub const LIST: Icon = Icon("\u{EA37}");
     pub const MAIL: Icon = Icon("\u{E715}");
-    pub const INBOX: Icon = Icon("\u{F2A3}");
+    pub const INBOX: Icon = Icon("\u{E896}");
     pub const SEND: Icon = Icon("\u{E724}");
     pub const REPLY: Icon = Icon("\u{E97A}");
     pub const REPLY_ALL: Icon = Icon("\u{EE35}");
     pub const FORWARD: Icon = Icon("\u{E72A}");
-    pub const ARCHIVE: Icon = Icon("\u{F03F}");
+    pub const ARCHIVE: Icon = Icon("\u{E7B8}");
     pub const DRAFT: Icon = Icon("\u{EC87}");
-    pub const JUNK: Icon = Icon("\u{E8F8}");
+    pub const JUNK: Icon = Icon("\u{ECE4}");
     pub const TAG: Icon = Icon("\u{E8EC}");
     pub const ATTACH: Icon = Icon("\u{E723}");
     pub const CONTACT: Icon = Icon("\u{E77B}");

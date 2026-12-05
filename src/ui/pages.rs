@@ -113,7 +113,12 @@ impl App {
                 (SettingsTab::Security, Icon::LOCK, "Security"),
                 (SettingsTab::Data, Icon::DATABASE, "Import and backup"),
             ] {
-                let r = ui.add_sized(vec2(ui.available_width(), 32.0), egui::SelectableLabel::new(self.settings_tab == tab, icon.with(label)));
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::click());
+                let active = self.settings_tab == tab;
+                if active || r.hovered() {
+                    ui.painter().rect_filled(rect, 8.0, if active { p.selected } else { p.hover });
+                }
+                ui.painter().text(rect.left_center() + vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, icon.with(label), regular(14.0), if active { p.text } else { p.muted });
                 if r.clicked() {
                     self.settings_tab = tab;
                 }
@@ -1007,7 +1012,8 @@ impl App {
                 }
                 ui.label(RichText::new("Contacts").font(semibold(18.0)));
             });
-            ui.add(egui::TextEdit::singleline(&mut self.pages.contact_query).hint_text("Find a contact").desired_width(f32::INFINITY));
+            ui.add_space(6.0);
+            ui.add(egui::TextEdit::singleline(&mut self.pages.contact_query).hint_text("Find a contact").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
             row_buttons(ui, |ui| {
                 if widgets::ghost_button(ui, &Icon::ADD.with("New")).clicked() {
                     self.pages.contact = Some((0, Contact::default(), String::new(), String::new()));
@@ -1042,7 +1048,19 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for e in all.iter().filter(|e| q.is_empty() || e.contact.display_name().to_lowercase().contains(&q) || e.contact.emails.iter().any(|m| m.to_lowercase().contains(&q))) {
                     let active = self.pages.contact.as_ref().is_some_and(|c| c.0 == e.id);
-                    let r = ui.add_sized(vec2(ui.available_width(), 44.0), egui::SelectableLabel::new(active, format!("{}\n{}", e.contact.display_name(), e.contact.emails.first().cloned().unwrap_or_default())));
+                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), egui::Sense::click());
+                    if active || r.hovered() {
+                        ui.painter().rect_filled(rect, 8.0, if active { p.selected } else { p.hover });
+                    }
+                    let name = e.contact.display_name();
+                    let top = egui::Rect::from_min_max(rect.min + vec2(12.0, 4.0), egui::pos2(rect.right() - 8.0, rect.center().y + 1.0));
+                    let bottom = egui::Rect::from_min_max(egui::pos2(rect.left() + 12.0, rect.center().y), rect.max - vec2(8.0, 4.0));
+                    if super::bidi::needs_native(&name) {
+                        super::bidi::paint(ui, top, &name, 14.0, true, p.text, false);
+                    } else {
+                        widgets::text_in(ui, top, &name, semibold(14.0), p.text);
+                    }
+                    widgets::text_in(ui, bottom, &e.contact.emails.first().cloned().unwrap_or_default(), regular(12.5), p.muted);
                     if r.clicked() {
                         self.pages.contact = Some((e.id, e.contact.clone(), e.contact.emails.join(", "), e.contact.phones.join(", ")));
                     }

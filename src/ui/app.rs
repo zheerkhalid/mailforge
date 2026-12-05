@@ -1296,7 +1296,12 @@ impl App {
                 self.reply(true);
             }
             "settings" => self.page = Page::Settings,
-            "contacts" => self.page = Page::Contacts,
+            "contacts" => {
+                self.page = Page::Contacts;
+                if let Some(e) = crate::contacts::list(&self.store).into_iter().find(|e| e.contact.full_name.starts_with("Omar")) {
+                    self.pages.contact = Some((e.id, e.contact.clone(), e.contact.emails.join(", "), e.contact.phones.join(", ")));
+                }
+            }
             "setup" => {
                 self.page = Page::Setup;
                 self.wizard = Some(Wizard::demo());

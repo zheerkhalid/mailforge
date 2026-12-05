@@ -92,11 +92,14 @@ impl Analysis {
     /// SAFETY: `dc` must be a valid device context with the font selected.
     unsafe fn new(dc: windows::Win32::Graphics::Gdi::HDC, text: &[u16]) -> Option<Analysis> {
         use windows::Win32::Globalization::{
-            ScriptStringAnalyse, SSA_FALLBACK, SSA_GLYPHS, SSA_LINK,
+            ScriptStringAnalyse, SSA_FALLBACK, SSA_GLYPHS, SSA_LINK, SSA_RTL,
         };
         if text.is_empty() {
             return None;
         }
+        // The paragraph direction follows the first strong letter (UAX #9, P2),
+        // so punctuation at the end of a Kurdish or Arabic line sits on its left.
+        let rtl = crate::util::starts_rtl(&String::from_utf16_lossy(text));
         let mut ssa = std::ptr::null_mut();
         ScriptStringAnalyse(
             dc,
@@ -104,7 +107,7 @@ impl Analysis {
             text.len() as i32,
             (text.len() * 3 / 2 + 16) as i32,
             -1,
-            SSA_GLYPHS | SSA_FALLBACK | SSA_LINK,
+            SSA_GLYPHS | SSA_FALLBACK | SSA_LINK | if rtl { SSA_RTL } else { Default::default() },
             0,
             None,
             None,

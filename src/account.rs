@@ -155,7 +155,7 @@ impl Default for SyncSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     #[serde(default)]
     pub id: i64,
@@ -177,6 +177,24 @@ pub struct Account {
     /// The server saves sent mail itself (Gmail), so no copy is uploaded.
     #[serde(default)]
     pub server_saves_sent: bool,
+}
+
+impl Default for Account {
+    fn default() -> Self {
+        Account {
+            id: 0,
+            name: String::new(),
+            kind: Kind::Imap,
+            incoming: Server::default(),
+            outgoing: Server::default(),
+            identities: Vec::new(),
+            sync: SyncSettings::default(),
+            oauth: None,
+            color: default_color(),
+            enabled: true,
+            server_saves_sent: false,
+        }
+    }
 }
 
 fn default_color() -> [u8; 3] {

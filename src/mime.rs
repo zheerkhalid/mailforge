@@ -401,7 +401,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
     p.html = html;
 
     // Attachments, calendar parts and OpenPGP markers.
-    for (i, part) in msg.parts.iter().enumerate() {
+    for part in msg.parts.iter() {
         let ct = part.content_type();
         let (ty, sub) = ct
             .map(|c| {

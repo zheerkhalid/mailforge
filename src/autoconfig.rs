@@ -15,18 +15,9 @@
 //! Every network access goes through the [`Net`] trait so that tests can
 //! replace it; [`RealNet`] is the real implementation.
 
+pub use crate::account::{AuthStyle, OAuthProvider, Security};
 use std::time::Duration;
 
-/// How the connection to a server is protected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Security {
-    /// TLS from the first byte ("SSL", implicit TLS).
-    Tls,
-    /// Plain connection upgraded with STARTTLS.
-    StartTls,
-    /// No encryption at all.
-    Plain,
-}
 
 /// The mail protocol a server speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -36,21 +27,7 @@ pub enum Protocol {
     Smtp,
 }
 
-/// How the user signs in to a server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum AuthStyle {
-    /// A password (or app password), sent over the protected connection.
-    Password,
-    /// An OAuth2 access token (XOAUTH2).
-    OAuth2,
-}
 
-/// The OAuth2 providers MailForge knows how to sign in with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum OAuthProvider {
-    Google,
-    Microsoft,
-}
 
 /// One server setting.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

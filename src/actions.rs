@@ -1,0 +1,378 @@
+//! What the user does to messages and folders. Each action changes the local
+//! store at once (so the window updates immediately) and, for IMAP accounts,
+//! queues the same change for the server.
+
+use crate::account::Kind;
+use crate::store::{self, Role, Store};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+fn kind_of(store: &Store, account_id: i64) -> Kind {
+    store.account(account_id).map(|a| a.kind).unwrap_or(Kind::Local)
+}
+
+/// Rows grouped by (account, folder): (id, uid).
+fn grouped(store: &Store, ids: &[i64]) -> BTreeMap<(i64, i64), Vec<(i64, i64)>> {
+    let mut g: BTreeMap<(i64, i64), Vec<(i64, i64)>> = BTreeMap::new();
+    for id in ids {
+        if let Some(s) = store.summary(*id) {
+            g.entry((s.account_id, s.folder_id)).or_default().push((*id, s.uid));
+        }
+    }
+    g
+}
+
+fn flag_name(bit: i64) -> &'static str {
+    store::imap_flag_names(bit).first().copied().unwrap_or("")
+}
+
+/// Sets or clears a flag bit (SEEN, FLAGGED, ANSWERED, FORWARDED, JUNK…).
+pub fn set_flag(store: &Store, ids: &[i64], bit: i64, on: bool) -> Result<(), String> {
+    for ((account, folder), rows) in grouped(store, ids) {
+        let mut uids = Vec::new();
+        for (id, uid) in &rows {
+            let before = store.summary(*id).map(|s| s.flags).unwrap_or(0);
+            let after = if on { store.change_flags(*id, bit, 0)? } else { store.change_flags(*id, 0, bit)? };
+            if before != after && *uid > 0 {
+                uids.push(*uid);
+            }
+        }
+        let name = flag_name(bit);
+        if kind_of(store, account) == Kind::Imap && !uids.is_empty() && !name.is_empty() {
+            let (add, remove): (Vec<&str>, Vec<&str>) = if on { (vec![name], vec![]) } else { (vec![], vec![name]) };
+            store.push_op(account, "flags", &json!({"folder": folder, "uids": uids, "add": add, "remove": remove}))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn mark_read(store: &Store, ids: &[i64], read: bool) -> Result<(), String> {
+    set_flag(store, ids, store::SEEN, read)
+}
+
+pub fn star(store: &Store, ids: &[i64], on: bool) -> Result<(), String> {
+    set_flag(store, ids, store::FLAGGED, on)
+}
+
+/// Adds or removes a tag (an IMAP keyword such as `$label1` or `project-x`).
+pub fn set_tag(store: &Store, ids: &[i64], keyword: &str, on: bool) -> Result<(), String> {
+    let keyword = keyword_from_label(keyword);
+    if keyword.is_empty() {
+        return Err("Enter a tag name.".into());
+    }
+    for ((account, folder), rows) in grouped(store, ids) {
+        let mut uids = Vec::new();
+        for (id, uid) in &rows {
+            store.set_keyword(*id, &keyword, on)?;
+            if *uid > 0 {
+                uids.push(*uid);
+            }
+        }
+        if kind_of(store, account) == Kind::Imap && !uids.is_empty() {
+            let (add, remove) = if on { (vec![keyword.clone()], vec![]) } else { (vec![], vec![keyword.clone()]) };
+            store.push_op(account, "flags", &json!({"folder": folder, "uids": uids, "add": add, "remove": remove}))?;
+        }
+    }
+    Ok(())
+}
+
+/// IMAP keywords are atoms: no spaces, brackets, quotes or `\`. Other
+/// characters (including non-Latin letters) are replaced by `_`.
+pub fn keyword_from_label(label: &str) -> String {
+    label
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_graphic() && !"(){]%*\"\\".contains(c) { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(60)
+        .collect()
+}
+
+/// Moves messages to another folder of the same account.
+pub fn move_to(store: &Store, ids: &[i64], dest: i64) -> Result<(), String> {
+    let dest_folder = store.folder(dest).ok_or("The folder no longer exists.")?;
+    for ((account, folder), rows) in grouped(store, ids) {
+        if folder == dest {
+            continue;
+        }
+        if account != dest_folder.account_id {
+            return Err("Messages can only be moved to folders of the same account.".into());
+        }
+        if kind_of(store, account) == Kind::Imap {
+            let uids: Vec<i64> = rows.iter().map(|r| r.1).filter(|u| *u > 0).collect();
+            let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+            for id in &ids {
+                store.set_hidden(*id, true)?;
+            }
+            store.push_op(account, "move", &json!({"folder": folder, "dest": dest, "uids": uids, "ids": ids}))?;
+        } else {
+            for (id, _) in rows {
+                let uid = store.max_uid(dest) + 1;
+                store.relocate(id, dest, uid)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes for good (no Trash).
+pub fn expunge(store: &Store, ids: &[i64]) -> Result<(), String> {
+    for ((account, folder), rows) in grouped(store, ids) {
+        if kind_of(store, account) == Kind::Imap {
+            let uids: Vec<i64> = rows.iter().map(|r| r.1).filter(|u| *u > 0).collect();
+            let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+            for id in &ids {
+                store.set_hidden(*id, true)?;
+            }
+            store.push_op(account, "expunge", &json!({"folder": folder, "uids": uids, "ids": ids}))?;
+        } else {
+            for (id, _) in rows {
+                store.delete_message(id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A folder with this role, created locally for POP3 and local accounts.
+pub fn local_folder(store: &Store, account_id: i64, role: Role) -> Option<i64> {
+    if let Some(f) = store.folder_by_role(account_id, role) {
+        return Some(f.id);
+    }
+    if kind_of(store, account_id) == Kind::Imap {
+        return None;
+    }
+    let path = match role {
+        Role::Inbox => "INBOX",
+        Role::Other => return None,
+        r => r.label(),
+    };
+    let id = store.upsert_folder(account_id, path, "/", role, false).ok()?;
+    let _ = store.update_folder_state(id, 1, 1, 0);
+    Some(id)
+}
+
+/// The folder for a role, creating it on the server if the account has none.
+fn role_folder(store: &Store, account_id: i64, role: Role) -> Result<i64, String> {
+    if let Some(id) = local_folder(store, account_id, role) {
+        return Ok(id);
+    }
+    let path = role.label().to_string();
+    let id = store.upsert_folder(account_id, &path, "/", role, false)?;
+    store.push_op(account_id, "create_folder", &json!({"path": path}))?;
+    Ok(id)
+}
+
+/// Delete: to Trash, or for good when already in Trash or Junk.
+pub fn delete(store: &Store, ids: &[i64]) -> Result<(), String> {
+    for ((account, folder), rows) in grouped(store, ids) {
+        let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        let role = store.folder(folder).map(|f| f.role).unwrap_or(Role::Other);
+        if matches!(role, Role::Trash | Role::Junk) {
+            expunge(store, &ids)?;
+        } else {
+            let trash = role_folder(store, account, Role::Trash)?;
+            move_to(store, &ids, trash)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn archive(store: &Store, ids: &[i64]) -> Result<(), String> {
+    for ((account, folder), rows) in grouped(store, ids) {
+        let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        let dest = role_folder(store, account, Role::Archive)?;
+        if dest != folder {
+            move_to(store, &ids, dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks as junk (moves to Junk and trains the filter) or as not junk (back to the Inbox).
+pub fn mark_junk(store: &Store, ids: &[i64], junk: bool) -> Result<(), String> {
+    for id in ids {
+        if let Some(raw) = store.raw(*id) {
+            crate::junk::train(store, &raw, junk);
+        }
+    }
+    set_flag(store, ids, if junk { store::NOTJUNK } else { store::JUNK }, false)?;
+    set_flag(store, ids, if junk { store::JUNK } else { store::NOTJUNK }, true)?;
+    for ((account, folder), rows) in grouped(store, ids) {
+        let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        let role = store.folder(folder).map(|f| f.role).unwrap_or(Role::Other);
+        if junk && role != Role::Junk {
+            let dest = role_folder(store, account, Role::Junk)?;
+            move_to(store, &ids, dest)?;
+        } else if !junk && role == Role::Junk {
+            let dest = role_folder(store, account, Role::Inbox)?;
+            move_to(store, &ids, dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Hides messages until `until`; they come back unread.
+pub fn snooze(store: &Store, ids: &[i64], until: i64) -> Result<(), String> {
+    for id in ids {
+        store.set_snooze(*id, until)?;
+    }
+    Ok(())
+}
+
+/// Blocks a sender: their mail goes straight to Trash from now on.
+pub fn block_sender(store: &Store, email: &str, move_existing: bool) -> Result<usize, String> {
+    let email = email.trim().to_lowercase();
+    if email.is_empty() {
+        return Ok(0);
+    }
+    store.block(&email, true);
+    if !move_existing {
+        return Ok(0);
+    }
+    let ids: Vec<i64> = {
+        let mut st = store
+            .conn
+            .prepare("SELECT m.id FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.from_addr=? AND m.hidden=0 AND f.role NOT IN ('trash','junk','sent','drafts')")
+            .map_err(|e| e.to_string())?;
+        let rows = st.query_map([&email], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.flatten().collect()
+    };
+    delete(store, &ids)?;
+    Ok(ids.len())
+}
+
+// ---------------------------------------------------------------------- folders
+
+pub fn create_folder(store: &Store, account_id: i64, parent: Option<i64>, name: &str) -> Result<i64, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a folder name.".into());
+    }
+    let (path, delim) = match parent.and_then(|p| store.folder(p)) {
+        Some(p) => {
+            let d = if p.delim.is_empty() { "/".to_string() } else { p.delim.clone() };
+            if name.contains(d.as_str()) {
+                return Err(format!("A folder name cannot contain \"{d}\"."));
+            }
+            (format!("{}{d}{name}", p.path), d)
+        }
+        None => {
+            let d = store.folders(account_id).iter().map(|f| f.delim.clone()).find(|d| !d.is_empty()).unwrap_or_else(|| "/".into());
+            (name.to_string(), d)
+        }
+    };
+    if store.folder_by_path(account_id, &path).is_some() {
+        return Err("A folder with that name already exists.".into());
+    }
+    let id = store.upsert_folder(account_id, &path, &delim, Role::Other, false)?;
+    if kind_of(store, account_id) == Kind::Imap {
+        store.push_op(account_id, "create_folder", &json!({"path": path}))?;
+    } else {
+        store.update_folder_state(id, 1, 1, 0)?;
+    }
+    Ok(id)
+}
+
+pub fn rename_folder(store: &Store, id: i64, new_name: &str) -> Result<(), String> {
+    let f = store.folder(id).ok_or("The folder no longer exists.")?;
+    if f.role == Role::Inbox {
+        return Err("The Inbox cannot be renamed.".into());
+    }
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("Enter a folder name.".into());
+    }
+    let new_path = match f.path.rfind(f.delim.as_str()).filter(|_| !f.delim.is_empty()) {
+        Some(i) => format!("{}{}{new_name}", &f.path[..i], f.delim),
+        None => new_name.to_string(),
+    };
+    // Sub-folders move along.
+    let prefix = format!("{}{}", f.path, f.delim);
+    for sub in store.folders(f.account_id) {
+        if !f.delim.is_empty() && sub.path.starts_with(&prefix) {
+            store.rename_folder(sub.id, &format!("{new_path}{}{}", f.delim, &sub.path[prefix.len()..]))?;
+        }
+    }
+    store.rename_folder(id, &new_path)?;
+    if kind_of(store, f.account_id) == Kind::Imap {
+        store.push_op(f.account_id, "rename_folder", &json!({"from": f.path, "to": new_path}))?;
+    }
+    Ok(())
+}
+
+pub fn delete_folder(store: &Store, id: i64) -> Result<(), String> {
+    let f = store.folder(id).ok_or("The folder no longer exists.")?;
+    if f.role != Role::Other {
+        return Err(format!("The {} folder cannot be deleted.", f.role.label()));
+    }
+    if kind_of(store, f.account_id) == Kind::Imap {
+        store.push_op(f.account_id, "delete_folder", &json!({"path": f.path}))?;
+    }
+    store.delete_folder(id)
+}
+
+/// Deletes every message in a folder for good (Empty Trash / Empty Junk).
+pub fn empty_folder(store: &Store, id: i64) -> Result<usize, String> {
+    let ids = store.folder_message_ids(id);
+    expunge(store, &ids)?;
+    Ok(ids.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::{Account, Identity};
+
+    #[test]
+    fn keywords() {
+        assert_eq!(keyword_from_label("Project X"), "Project_X");
+        assert_eq!(keyword_from_label("$label1"), "$label1");
+        assert_eq!(keyword_from_label("کار"), "");
+    }
+
+    fn local_store() -> (Store, i64, i64) {
+        let s = Store::open_temp("actions").unwrap();
+        let mut a = Account { name: "Local".into(), kind: Kind::Local, identities: vec![Identity { email: "me@example.test".into(), ..Default::default() }], ..Default::default() };
+        s.save_account(&mut a).unwrap();
+        let inbox = local_folder(&s, a.id, Role::Inbox).unwrap();
+        (s, a.id, inbox)
+    }
+
+    #[test]
+    fn local_moves_and_deletes() {
+        let (s, acct, inbox) = local_store();
+        let raw = b"From: bob@example.test\r\nSubject: hi\r\nMessage-ID: <1@example.test>\r\n\r\nbody\r\n";
+        let (id, _) = s.insert_message(&store::NewMessage { account_id: acct, folder_id: inbox, uid: 1, flags: 0, keywords: &[], size: 0, internal_date: 0, modseq: 0, raw, full: true }).unwrap();
+        mark_read(&s, &[id], true).unwrap();
+        assert!(s.summary(id).unwrap().seen());
+        set_tag(&s, &[id], "Work", true).unwrap();
+        assert_eq!(s.summary(id).unwrap().keywords, vec!["Work"]);
+        archive(&s, &[id]).unwrap();
+        let arch = s.folder_by_role(acct, Role::Archive).unwrap();
+        assert_eq!(s.summary(id).unwrap().folder_id, arch.id);
+        delete(&s, &[id]).unwrap();
+        let trash = s.folder_by_role(acct, Role::Trash).unwrap();
+        assert_eq!(s.summary(id).unwrap().folder_id, trash.id);
+        delete(&s, &[id]).unwrap();
+        assert!(s.summary(id).is_none(), "deleting in Trash removes it");
+        assert_eq!(s.pending_ops(), 0, "local accounts queue nothing");
+    }
+
+    #[test]
+    fn folders() {
+        let (s, acct, inbox) = local_store();
+        let p = create_folder(&s, acct, None, "Projects").unwrap();
+        let c = create_folder(&s, acct, Some(p), "ئەرشیف").unwrap();
+        assert_eq!(s.folder(c).unwrap().path, "Projects/ئەرشیف");
+        assert!(create_folder(&s, acct, None, "Projects").is_err());
+        rename_folder(&s, p, "Work").unwrap();
+        assert_eq!(s.folder(c).unwrap().path, "Work/ئەرشیف");
+        assert!(rename_folder(&s, inbox, "x").is_err());
+        assert!(delete_folder(&s, inbox).is_err());
+        delete_folder(&s, c).unwrap();
+        assert!(s.folder(c).is_none());
+    }
+}

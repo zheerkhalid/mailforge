@@ -290,14 +290,24 @@ fn mailbox_list(list: &[Mailbox]) -> BAddress<'static> {
 
 /// Builds the message bytes for a draft.
 pub fn build(draft: &Draft, account: &Account, now: i64, pgp: Option<PgpParts>) -> Result<Built, String> {
+    build_inner(draft, account, now, pgp, true)
+}
+
+/// Builds a draft for the server's Drafts folder: recipients may be missing,
+/// and nothing is signed or encrypted yet.
+pub fn build_draft(draft: &Draft, account: &Account, now: i64) -> Result<Built, String> {
+    build_inner(draft, account, now, None, false)
+}
+
+fn build_inner(draft: &Draft, account: &Account, now: i64, pgp: Option<PgpParts>, sending: bool) -> Result<Built, String> {
     let id = account.identities.get(draft.identity).or(account.identities.first()).ok_or("The account has no sender address.")?;
     let to = parse_addresses(&draft.to)?;
     let cc = parse_addresses(&draft.cc)?;
     let mut bcc = parse_addresses(&draft.bcc)?;
-    if id.bcc_self && !bcc.iter().any(|b| b.email.eq_ignore_ascii_case(&id.email)) {
+    if sending && id.bcc_self && !bcc.iter().any(|b| b.email.eq_ignore_ascii_case(&id.email)) {
         bcc.push(Mailbox { name: id.name.clone(), email: id.email.clone() });
     }
-    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+    if sending && to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err("Add at least one recipient.".into());
     }
     let domain = crate::util::domain_of(&id.email);

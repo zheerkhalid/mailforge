@@ -438,7 +438,12 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
         if mime == "application/pgp-encrypted" || mime == "application/pgp-signature" {
             continue;
         }
-        let name = match part.attachment_name() {
+        // Bidirectional controls would let "photo<RLO>gpj.exe" display as
+        // "photoexe.jpg"; they never belong in a file name.
+        let given = part
+            .attachment_name()
+            .map(|n| n.chars().filter(|c| !crate::util::is_bidi_control(*c)).collect::<String>());
+        let name = match given {
             Some(n) if !n.trim().is_empty() => n.trim().to_string(),
             _ => match &part.body {
                 PartType::Message(m) => format!(
@@ -527,20 +532,28 @@ pub fn header_block(raw: &[u8]) -> &[u8] {
 }
 
 /// File types that can run code when opened: warn before opening them.
+///
+/// The name is judged as it will be written to disk ([`crate::util::safe_file_name`]),
+/// so tricks such as "run.exe." or "run.exe " (Windows drops the trailing dot
+/// and space) are seen for what they are.
 pub fn risky_extension(name: &str) -> bool {
-    const RISKY: [&str; 40] = [
-        "exe", "com", "scr", "pif", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "ps1",
-        "psm1", "msi", "msp", "mst", "hta", "cpl", "msc", "jar", "lnk", "url", "reg", "inf",
-        "scf", "iso", "img", "vhd", "vhdx", "docm", "xlsm", "pptm", "dotm", "html", "htm", "svg",
-        "chm", "appx", "msix",
+    const RISKY: [&str; 72] = [
+        "exe", "com", "scr", "pif", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "ws",
+        "wsc", "sct", "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psd1", "psm1", "msh",
+        "msh1", "msh2", "mshxml", "msh1xml", "msh2xml", "msi", "msp", "mst", "msu", "hta", "cpl",
+        "msc", "jar", "jnlp", "lnk", "url", "website", "reg", "inf", "scf", "iso", "img", "vhd",
+        "vhdx", "docm", "xlsm", "pptm", "dotm", "xlam", "ppam", "xll", "html", "htm", "mht",
+        "mhtml", "xhtml", "svg", "chm", "appx", "msix", "appxbundle", "msixbundle", "application",
+        "appref-ms", "gadget", "settingcontent-ms", "library-ms", "diagcab",
     ];
-    let lower = name.to_ascii_lowercase();
+    let lower = crate::util::safe_file_name(name).to_lowercase();
     let ext = lower.rsplit('.').next().unwrap_or("");
     RISKY.contains(&ext) || double_extension(&lower)
 }
 
 /// "invoice.pdf.exe": a harmless-looking name hiding the real type.
 pub fn double_extension(name: &str) -> bool {
+    let name = crate::util::safe_file_name(name).to_lowercase();
     let parts: Vec<&str> = name.rsplitn(3, '.').collect();
     parts.len() == 3
         && ["pdf", "doc", "docx", "xls", "xlsx", "jpg", "png", "txt", "zip"].contains(&parts[1])
@@ -649,6 +662,112 @@ JVBERi0xLjQK\r\n\
         assert!(parse(raw.as_bytes()).is_some());
     }
 
+    /// Random damage to real-looking messages: parsing, the HTML pipeline and
+    /// attachment reading must neither panic nor hang. Runs on a 1 MB stack,
+    /// like the main thread on Windows.
+    #[test]
+    fn fuzzed_messages_do_not_panic_or_hang() {
+        let h = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let seeds: Vec<Vec<u8>> = vec![
+                    MULTI.as_bytes().to_vec(),
+                    b"Subject: =?windows-1256?B?x+Tj2uTj?=\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/html; charset=windows-1256\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p dir=3Drtl><b>=C7=E1=E3=DA=E1=E3</b><img src=3D\"cid:i@x\"><a href=3D\"https://x.test\">www.bank.test</a></p>\r\n--a\r\nContent-Type: image/png\r\nContent-ID: <i@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--a--\r\n".to_vec(),
+                    b"Content-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261205T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".to_vec(),
+                ];
+                let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+                let mut rnd = move || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                };
+                let specials: &[&[u8]] = &[b"\r\n", b"--", b"=?", b"?=", b"<", b">", b"\"", b";", b"boundary=", b"Content-Type: multipart/mixed; boundary=z\r\n\r\n--z\r\n", b"=\r\n", b"\x00", b"\xff\xfe", b"<div>", b"</style>", b"url(", b"cid:", b"\\"];
+                let start = std::time::Instant::now();
+                for round in 0..1500 {
+                    let mut m = seeds[round % seeds.len()].clone();
+                    for _ in 0..(1 + rnd() % 8) {
+                        let pos = (rnd() as usize) % (m.len() + 1);
+                        match rnd() % 4 {
+                            0 => m.truncate(pos),
+                            1 => {
+                                let s = specials[(rnd() as usize) % specials.len()];
+                                m.splice(pos..pos, s.iter().copied());
+                            }
+                            2 if pos < m.len() => m[pos] = rnd() as u8,
+                            _ => {
+                                let end = (pos + (rnd() as usize % 64)).min(m.len());
+                                m.drain(pos..end);
+                            }
+                        }
+                    }
+                    if let Some(p) = parse(&m) {
+                        if let Some(html) = &p.html {
+                            let prepared = crate::html::prepare(html, &Default::default(), round % 2 == 0);
+                            let _ = crate::html::blocks(&prepared.html);
+                        }
+                        for a in &p.attachments {
+                            let _ = attachment_bytes(&m, a.part);
+                            let _ = risky_extension(&a.name);
+                            let _ = crate::util::safe_file_name(&a.name);
+                        }
+                        let _ = p.calendar.as_deref().map(crate::ics::parse_invite);
+                    }
+                    let _ = crate::pgp::find_signed(&m);
+                    let _ = crate::pgp::find_encrypted(&m);
+                }
+                start.elapsed()
+            })
+            .unwrap();
+        let took = h.join().expect("no panic or stack overflow");
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    }
+
+    #[test]
+    fn hostile_structure_does_not_crash() {
+        let h = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                // Thousands of nested multiparts and attached messages.
+                for kind in ["multipart/mixed; boundary=b{i}", "message/rfc822"] {
+                    let mut raw = String::from("Subject: deep\r\n");
+                    for i in 0..5000 {
+                        raw.push_str(&format!("Content-Type: {}\r\n\r\n", kind.replace("{i}", &i.to_string())));
+                        if kind.starts_with("multipart") {
+                            raw.push_str(&format!("--b{i}\r\n"));
+                        }
+                    }
+                    raw.push_str("Content-Type: text/plain\r\n\r\ndeep text\r\n");
+                    let _ = parse(raw.as_bytes());
+                }
+                // Many parts, a huge header and a long line.
+                let mut raw = String::from("Subject: many\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n");
+                for i in 0..20_000 {
+                    raw.push_str(&format!("--m\r\nContent-Type: application/octet-stream; name=\"f{i}.exe.\"\r\n\r\nx\r\n"));
+                }
+                raw.push_str("--m--\r\n");
+                let p = parse(raw.as_bytes()).unwrap();
+                assert!(p.attachments.iter().take(5).all(|a| risky_extension(&a.name)));
+                let raw = format!("Subject: {}\r\nTo: {}\r\n\r\n{}", "s".repeat(1 << 20), "a@b.test, ".repeat(50_000), "x".repeat(4 << 20));
+                assert!(parse(raw.as_bytes()).is_some());
+            })
+            .unwrap();
+        h.join().expect("no panic or stack overflow");
+    }
+
+    #[test]
+    fn arabic_script_charsets() {
+        // windows-1256 body and header (Arabic, with Kurdish letters ڕ ۆ ێ in UTF-8 for comparison).
+        let raw = b"Subject: =?windows-1256?Q?=C7=E1=DA=D1=C8=ED=C9?=\r\nContent-Type: text/plain; charset=windows-1256\r\n\r\n\xc7\xe1\xda\xd1\xc8\xed\xc9\r\n";
+        let p = parse(raw).unwrap();
+        assert_eq!(p.subject, "العربية");
+        assert_eq!(p.text.unwrap().trim(), "العربية");
+        let raw = "Subject: =?UTF-8?B?2ZXbjNmF25XbjNmEINqV25bamNin2YbblQ==?=\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nبەخێربێیت ڕۆژباش\r\n";
+        let p = parse(raw.as_bytes()).unwrap();
+        assert!(p.subject.contains('ڕ') || p.subject.contains('ێ'), "{}", p.subject);
+        assert!(p.text.unwrap().contains("ڕۆژباش"));
+    }
+
     #[test]
     fn rfc2047_and_rfc2231_names() {
         let raw = "Subject: =?utf-8?q?caf=C3=A9?= =?utf-8?b?IOKYlQ==?=\r\nFrom: =?iso-8859-1?q?Andr=E9?= <andre@example.test>\r\n\r\nx";
@@ -691,6 +810,15 @@ JVBERi0xLjQK\r\n\
         assert!(risky_extension("invoice.pdf.exe"));
         assert!(!risky_extension("invoice.pdf"));
         assert!(!risky_extension("photo.jpg"));
+        // Windows drops trailing dots and spaces, so these are programs.
+        assert!(risky_extension("invoice.exe."));
+        assert!(risky_extension("invoice.exe . ."));
+        assert!(risky_extension("script.JS "));
+        // Right-to-left override: shows as "photoexe.jpg".
+        assert!(risky_extension("photo\u{202E}gpj.exe"));
+        assert!(risky_extension("report.pdf\u{202E}.exe"));
+        assert!(risky_extension("setup.appref-ms"));
+        assert!(double_extension("invoice.pdf.exe."));
         assert!(!double_extension("archive.tar.gz"));
     }
 

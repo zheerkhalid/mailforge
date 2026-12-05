@@ -705,6 +705,14 @@ impl Client {
         }
         if server.security == Security::StartTls {
             c.run("STARTTLS")?;
+            // Anything already received after the OK was sent before TLS
+            // and could have been injected by someone on the network
+            // (STARTTLS response injection): refuse rather than read it later
+            // as if it came through the encrypted channel.
+            if !c.buf.is_empty() {
+                return Err(Error::new(ErrorKind::Tls, "The server sent unexpected data before encryption started. The connection was closed for safety."));
+            }
+            c.pending.clear();
             let tcp = match std::mem::replace(&mut c.stream, Stream::None) {
                 Stream::Plain(t) => t,
                 _ => return Err(Error::new(ErrorKind::Tls, "STARTTLS on a connection that is not plain.")),
@@ -1126,13 +1134,26 @@ impl Client {
     }
 
     /// Removes \Deleted messages: only the given UIDs when UIDPLUS allows.
+    ///
+    /// Without UIDPLUS, a plain EXPUNGE would also remove messages that
+    /// another mail program only marked as deleted (for example Thunderbird's
+    /// "mark as deleted" mode). Those are unmarked for the moment of the
+    /// EXPUNGE and marked again afterwards.
     pub fn uid_expunge(&mut self, set: &str) -> Result<()> {
         if self.has("UIDPLUS") {
             self.run(&format!("UID EXPUNGE {set}"))?;
-        } else {
-            self.run("EXPUNGE")?;
+            return Ok(());
         }
-        Ok(())
+        let others = self.uid_search(&format!("DELETED NOT UID {set}"))?;
+        let others = make_set(&others);
+        if !others.is_empty() {
+            self.uid_store(&others, "-FLAGS.SILENT", &["\\Deleted"])?;
+        }
+        let result = self.run("EXPUNGE");
+        if !others.is_empty() {
+            let _ = self.uid_store(&others, "+FLAGS.SILENT", &["\\Deleted"]);
+        }
+        result.map(|_| ())
     }
 
     /// Uploads a message; returns its new UID when the server reports it.
@@ -1341,6 +1362,58 @@ pub fn quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server on 127.0.0.1 that answers STARTTLS and then, in the same
+    /// packet, a forged response (what an attacker on the path would add).
+    #[test]
+    fn starttls_response_injection_is_refused() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            w.write_all(b"* OK [CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED] ready\r\n").unwrap();
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let tag = line.split(' ').next().unwrap().to_string();
+            w.write_all(format!("{tag} OK Begin TLS\r\n* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n").as_bytes()).unwrap();
+            let mut rest = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut rest);
+        });
+        let server = Server { host: "127.0.0.1".into(), port, security: Security::StartTls, username: "u".into(), ..Default::default() };
+        let err = Client::connect(&server, Duration::from_secs(5)).err().expect("must not connect");
+        assert_eq!(err.kind, ErrorKind::Tls);
+        assert!(err.message.contains("before encryption"), "{}", err.message);
+        let _ = h.join();
+    }
+
+    #[test]
+    fn starttls_refused_fails_closed() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            w.write_all(b"* OK ready\r\n").unwrap();
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let tag = line.split(' ').next().unwrap().to_string();
+                if line.to_ascii_uppercase().contains("CAPABILITY") {
+                    w.write_all(format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n{tag} OK done\r\n").as_bytes()).unwrap();
+                } else {
+                    w.write_all(format!("{tag} BAD no TLS here\r\n").as_bytes()).unwrap();
+                }
+                line.clear();
+            }
+        });
+        let server = Server { host: "127.0.0.1".into(), port, security: Security::StartTls, username: "u".into(), ..Default::default() };
+        assert!(Client::connect(&server, Duration::from_secs(5)).is_err(), "a refused STARTTLS must not fall back to plain text");
+        drop(h);
+    }
 
     #[test]
     fn modified_utf7() {

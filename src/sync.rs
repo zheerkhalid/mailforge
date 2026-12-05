@@ -707,7 +707,12 @@ pub fn queue_send(store: &Store, account_id: i64, built: &crate::compose::Built,
 /// Returns its draft id, so the composer can reopen it.
 pub fn cancel_send(store: &Store, outbox_id: i64) -> Option<i64> {
     let draft: i64 = store.conn.query_row("SELECT draft_id FROM outbox WHERE id=? AND status IN ('queued','failed')", [outbox_id], |r| r.get(0)).ok()?;
-    store.conn.execute("DELETE FROM outbox WHERE id=? AND status IN ('queued','failed')", [outbox_id]).ok()?;
+    // The sender thread may have picked the message up in the meantime: only
+    // report success when this call really took it out of the queue.
+    let removed = store.conn.execute("DELETE FROM outbox WHERE id=? AND status IN ('queued','failed')", [outbox_id]).ok()?;
+    if removed == 0 {
+        return None;
+    }
     if draft > 0 {
         let _ = store.conn.execute("UPDATE drafts SET uploaded=0 WHERE id=?", [draft]);
     }
@@ -759,7 +764,12 @@ pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
             let _ = store.conn.execute("UPDATE outbox SET status='failed', error='The account was removed.' WHERE id=?", [id]);
             continue;
         };
-        let _ = store.conn.execute("UPDATE outbox SET status='sending' WHERE id=?", [id]);
+        // Claim the message. If Undo took it out (or changed it) since the
+        // list was read, it must not be sent.
+        let claimed = store.conn.execute("UPDATE outbox SET status='sending' WHERE id=? AND status='queued' AND send_at<=?", rusqlite::params![id, now]).unwrap_or(0);
+        if claimed == 0 {
+            continue;
+        }
         let to: Vec<String> = recipients.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
         let from = crate::mime::parse(&raw).and_then(|p| p.from.map(|f| f.email)).unwrap_or_else(|| account.email());
         let result = smtp_credentials(store, &account)
@@ -1375,6 +1385,61 @@ mod tests {
         let sent_local = store.folder_by_role(a.id, Role::Sent).unwrap();
         assert_eq!(sent_local.total, 1);
         assert_eq!(store.suggest("bo", 5).first().map(|x| x.1.clone()), Some("bob@example.test".into()));
+    }
+
+    /// Without UIDPLUS a move ends in a plain EXPUNGE. A message that another
+    /// mail program only marked as deleted must survive it.
+    #[test]
+    fn move_without_uidplus_keeps_other_programs_deleted_mail() {
+        let (srv, store, a) = setup(FakeOptions { move_ext: false, uidplus: false, qresync: false, condstore: false, ..FakeOptions::default() });
+        for i in 1..=3 {
+            srv.deliver(ALICE, "INBOX", &mail(i, &format!("Message {i}")), &[]);
+        }
+        round(&store, &a);
+        let uids: Vec<u32> = srv.messages(ALICE, "INBOX").iter().map(|m| m.uid).collect();
+        // Another program marks message 2 as deleted but does not expunge.
+        srv.set_flags(ALICE, "INBOX", uids[1], &["\\Deleted"]);
+        let ib = inbox(&store, &a);
+        let m1 = store.message_by_uid(ib.id, uids[0] as i64).unwrap();
+        crate::actions::archive(&store, &[m1]).unwrap();
+        round(&store, &a);
+        let left = srv.messages(ALICE, "INBOX");
+        assert_eq!(srv.messages(ALICE, "Archive").len(), 1, "moved");
+        assert_eq!(left.len(), 2, "only the moved message left the Inbox: {:?}", left.iter().map(|m| (m.uid, m.flags.clone())).collect::<Vec<_>>());
+        let kept = left.iter().find(|m| m.uid == uids[1]).expect("the other program's message is still there");
+        assert!(kept.flags.iter().any(|f| f == "\\Deleted"), "and still marked as deleted");
+    }
+
+    /// Undo send races the sender thread: whatever the timing, a message whose
+    /// undo succeeded must never reach the server, and one whose undo failed
+    /// must have been sent.
+    #[test]
+    fn undo_send_never_sends_a_cancelled_message() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        let mut d = crate::compose::new_draft(&a, 0);
+        d.to = "bob@example.test".into();
+        let other = Store::open(&store.dir).unwrap();
+        let mut cancelled = 0;
+        let rounds = 40;
+        for i in 0..rounds {
+            d.subject = format!("race {i}");
+            let built = crate::compose::build(&d, &a, crate::util::now(), None).unwrap();
+            let ob = queue_send(&store, a.id, &built, &d.subject, crate::util::now(), 0, 0, "").unwrap();
+            let dir = store.dir.clone();
+            let sender = std::thread::spawn(move || {
+                let s = Store::open(&dir).unwrap();
+                send_due(&s, crate::util::now())
+            });
+            if i % 3 != 0 {
+                std::thread::sleep(Duration::from_micros(200 * (i % 7) as u64));
+            }
+            if cancel_send(&other, ob).is_some() {
+                cancelled += 1;
+            }
+            sender.join().unwrap();
+        }
+        let sent: Vec<String> = srv.sent().iter().map(|e| String::from_utf8_lossy(&e.data).to_string()).collect();
+        assert_eq!(sent.len() + cancelled, rounds, "{cancelled} cancelled, {} sent", sent.len());
     }
 
     #[test]

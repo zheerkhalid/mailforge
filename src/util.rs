@@ -249,29 +249,47 @@ pub fn looks_like_email(s: &str) -> bool {
     }
 }
 
+/// Unicode bidirectional formatting characters (LRE…RLO, LRI…PDI, LRM, RLM, ALM).
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(c as u32, 0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C)
+}
+
 /// A file name that is safe on Windows.
 pub fn safe_file_name(name: &str) -> String {
     let mut out: String = name
         .chars()
+        // Bidirectional controls make "photo<RLO>gpj.exe" look like "photoexe.jpg".
+        .filter(|c| !is_bidi_control(*c))
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if (c as u32) < 32 => '_',
+            c if (c as u32) < 32 || c as u32 == 0x7f => '_',
             c => c,
         })
         .collect();
-    out = out.trim().trim_end_matches('.').to_string();
+    // Windows drops trailing dots and spaces: "run.exe. " is run.exe.
+    out = out.trim().trim_end_matches(['.', ' ']).to_string();
     if out.is_empty() {
         out = "attachment".into();
     }
-    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
-    const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    if RESERVED.contains(&stem.as_str()) {
+    // Device names are reserved with any extension, also with spaces before
+    // the dot ("CON .txt") and with superscript digits (COM¹).
+    let stem = out.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    const RESERVED: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let numbered = |p: &str| {
+        stem.strip_prefix(p).is_some_and(|d| {
+            let mut ch = d.chars();
+            matches!((ch.next(), ch.next()), (Some('0'..='9' | '¹' | '²' | '³'), None))
+        })
+    };
+    if RESERVED.contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
         out.insert(0, '_');
     }
-    ellipsize_bytes(&out, 180)
+    let out = ellipsize_bytes(&out, 180);
+    // Cutting can leave a trailing dot or space again.
+    match out.trim_end_matches(['.', ' ']) {
+        "" => "attachment".into(),
+        t => t.to_string(),
+    }
 }
 
 fn ellipsize_bytes(s: &str, max: usize) -> String {
@@ -351,6 +369,18 @@ mod tests {
         assert!(!looks_like_email("al ice@example.test"));
         assert_eq!(safe_file_name("a/b:c?.pdf"), "a_b_c_.pdf");
         assert_eq!(safe_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_file_name("con .txt"), "_con .txt");
+        assert_eq!(safe_file_name("COM¹.log"), "_COM¹.log");
+        assert_eq!(safe_file_name("LPT0"), "_LPT0");
+        assert_eq!(safe_file_name("CONOUT$"), "_CONOUT$");
+        assert_eq!(safe_file_name("COMMON.txt"), "COMMON.txt");
+        assert_eq!(safe_file_name("COM10.txt"), "COM10.txt");
+        assert_eq!(safe_file_name("run.exe. . "), "run.exe");
+        assert_eq!(safe_file_name("photo\u{202E}gpj.exe"), "photogpj.exe");
+        assert_eq!(safe_file_name("x.txt:Zone.Identifier:$DATA"), "x.txt_Zone.Identifier_$DATA");
+        assert_eq!(safe_file_name("..\\..\\evil.dll"), ".._.._evil.dll");
+        assert_eq!(safe_file_name("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(safe_file_name("..."), "attachment");
         assert_eq!(safe_file_name(""), "attachment");
         assert!(has_rtl("سڵاو"));
         assert!(starts_rtl("  سڵاو hello"));

@@ -25,6 +25,9 @@ pub struct Importer<'a> {
     top: String,
     folders: HashMap<Vec<String>, (i64, i64)>,
     pub count: usize,
+    /// Messages left out because the folder already has them (importing
+    /// the same file twice).
+    pub skipped: usize,
 }
 
 impl<'a> Importer<'a> {
@@ -32,7 +35,7 @@ impl<'a> Importer<'a> {
         let a = account(store)?;
         let top = crate::util::squash_ws(top).replace('/', "-");
         let top = if top.trim().is_empty() { "Imported".to_string() } else { top };
-        Ok(Importer { store, account: a.id, top, folders: HashMap::new(), count: 0 })
+        Ok(Importer { store, account: a.id, top, folders: HashMap::new(), count: 0, skipped: 0 })
     }
 
     fn folder(&mut self, path: &[String]) -> Result<(i64, i64), String> {
@@ -52,6 +55,32 @@ impl<'a> Importer<'a> {
         Ok((id, next))
     }
 
+    /// Whether `folder` already holds this message: the same Message-ID, or
+    /// for messages without one, the same subject, date and size (the date
+    /// as the store records it: the Date header, else the import date).
+    fn already_there(&self, folder: i64, raw: &[u8], fallback_date: i64) -> bool {
+        let headers = mail_parser::MessageParser::default().parse_headers(raw);
+        let msgid = headers.as_ref().and_then(|h| h.message_id()).unwrap_or("").trim().to_string();
+        let conn = &self.store.conn;
+        if !msgid.is_empty() {
+            return conn
+                .query_row(
+                    "SELECT 1 FROM messages WHERE account_id=?1 AND msgid=?2 AND folder_id=?3 LIMIT 1",
+                    rusqlite::params![self.account, msgid, folder],
+                    |_| Ok(()),
+                )
+                .is_ok();
+        }
+        let subject = headers.as_ref().and_then(|h| h.subject()).unwrap_or("").trim().to_string();
+        let date = headers.as_ref().and_then(|h| h.date()).map(|d| d.to_timestamp()).filter(|d| *d > 0).unwrap_or(fallback_date);
+        conn.query_row(
+            "SELECT 1 FROM messages WHERE folder_id=?1 AND msgid='' AND subject=?2 AND date=?3 AND size=?4 LIMIT 1",
+            rusqlite::params![folder, subject, date, raw.len() as i64],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
     pub fn add(&mut self, m: ImportedMessage) -> Result<(), String> {
         if m.deleted {
             return Ok(());
@@ -68,6 +97,10 @@ impl<'a> Importer<'a> {
             flags |= store::ANSWERED;
         }
         let date = m.date.unwrap_or_else(crate::util::now);
+        if self.already_there(folder, &m.raw, date) {
+            self.skipped += 1;
+            return Ok(());
+        }
         self.store.insert_message(&NewMessage { account_id: self.account, folder_id: folder, uid, flags, keywords: &[], size: m.raw.len() as i64, internal_date: date, modseq: 0, raw: &m.raw, full: true })?;
         self.folders.insert(m.folder.clone(), (folder, uid + 1));
         self.count += 1;
@@ -103,6 +136,11 @@ mod tests {
         assert!(String::from_utf8_lossy(&s.raw(first.id).unwrap()).contains("\nFrom the start"));
         // Arabic text is searchable.
         assert_eq!(s.list(&store::View::Search("سلام".into()), Default::default(), false, 10).len(), 1);
+        // Importing the same file again adds nothing.
+        let mut again = Importer::new(&s, "Old mail").unwrap();
+        crate::import::read_mbox(&path, vec!["Inbox".into()], &mut |m| again.add(m)).unwrap();
+        assert_eq!((again.count, again.skipped), (0, 2));
+        assert_eq!(s.list(&store::View::Folder(f.id), Default::default(), false, 10).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

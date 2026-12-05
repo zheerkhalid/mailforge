@@ -3,6 +3,29 @@
 All notable changes to MailForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-05
+
+A review of security, data safety and robustness.
+
+### Security
+
+- **Risky attachments could open without a warning.** A name ending in a dot or a space ("invoice.exe.", "run.js ") was not recognised as a program, but Windows saves it as one. Names are now judged as they are saved. More program types are recognised (for example .appref-ms, .settingcontent-ms, .ps2, .wsc, .mhtml).
+- **Hidden file types.** Right-to-left override characters, which can make a program called "photo[RLO]gpj.exe" look like "photoexe.jpg", are removed from attachment names. Reserved Windows names written with spaces or superscript digits ("CON .txt", "COM¹") are made safe as well.
+- **Look-alike link warning was skipped.** The warning for links whose text shows another site did not appear when the address was written in a form the viewer normalises (upper case, a default port, no trailing slash, international letters). Links are now compared after normalising.
+- **CSS could reach the network.** Escaped CSS (`\75 rl(…)`), comments inside it and `image-set("…")` slipped past the filter that removes web addresses from styles; trackers were then not caught when pictures were allowed. Style text is now read the way a browser reads it, and it can no longer close its own `<style>` element.
+- **STARTTLS injection.** Data sent before encryption started (which someone on the network could have inserted) is now refused for IMAP and POP3 instead of being read as if it had come through the encrypted connection.
+- **Server settings over plain http.** The unencrypted autoconfig lookup no longer sends your address, and its answer is only used when it points at your own mail domain, so a forged answer cannot send your password elsewhere.
+- **OpenPGP.** A good signature from a key that belongs to a different address than the sender's is no longer shown as a checked signature for the sender.
+
+### Fixed
+
+- **Hostile HTML could hang or crash MailForge.** Formatted mail with very deep nesting took minutes to process (200 000 nested elements: over three minutes) or crashed the program while new mail was being saved. Nesting is now limited before the mail is read, and the same message takes well under a second.
+- **Mail marked as deleted by another program could be lost.** On servers without UIDPLUS, moving or deleting a message also removed every message another mail program had only marked as deleted. Those messages are now left alone.
+- **Undo send could fail to stop a message.** If Undo was pressed at the moment the message was being picked up for sending, MailForge reported "Sending cancelled" while the message still went out. Now a message is either cancelled or sent, never both.
+- **Slow first synchronisation of big mailboxes.** Grouping each new message into its conversation searched every message already stored, so storing mail got slower and slower (a 100 000-message mailbox needed well over ten minutes of work on this computer alone). References are now kept in an index; existing databases are updated on first start.
+- **Conversation view froze in big mailboxes.** With conversations turned on, the message list of a 100 000-message folder took minutes to build, during which the window did not respond. The newest conversations are now picked first and the list appears at once.
+- **Importing twice made duplicates.** Importing the same mbox, .eml or Maildir again now skips messages the folder already has.
+
 ## [1.0.0] - 2026-12-05
 
 The first release.
@@ -52,4 +75,5 @@ The first release.
 - Kurdish, Arabic and other right-to-left text drawn by Windows (Uniscribe): letters joined, lines in the right order, punctuation on the correct side.
 - `--demo` mode with invented mail, and `--selftest` against a mail server that runs inside the program on 127.0.0.1.
 
+[1.0.1]: https://github.com/zheerkhalid/mailforge/releases/tag/v1.0.1
 [1.0.0]: https://github.com/zheerkhalid/mailforge/releases/tag/v1.0.0

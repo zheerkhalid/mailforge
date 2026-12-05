@@ -1,6 +1,6 @@
 [package]
 name = "mailforge"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "A private, local-first email client for Windows: IMAP, SMTP, OpenPGP and proper right-to-left text"
 authors = ["Zheer Khalid (https://zheer.dev)"]

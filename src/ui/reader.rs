@@ -88,9 +88,17 @@ fn decrypt(store: &Store, raw: &[u8], passphrases: &[String]) -> Result<(Vec<u8>
     Err(wrong_pass)
 }
 
-fn signer_text(v: &crate::pgp::Verification) -> (bool, String) {
+pub(crate) fn signer_text(v: &crate::pgp::Verification, from_email: &str) -> (bool, String) {
     if v.valid {
-        (true, format!("Signed by {} (signature checked)", v.signer_user.clone().unwrap_or_else(|| v.signer_key_id.clone().unwrap_or_default())))
+        let who = v.signer_user.clone().unwrap_or_else(|| v.signer_key_id.clone().unwrap_or_default());
+        // A good signature only vouches for the sender if the key belongs to
+        // the address in From; anyone can sign a message that claims to be
+        // from someone else.
+        let from = from_email.trim().to_lowercase();
+        if !from.is_empty() && !who.to_lowercase().contains(&from) {
+            return (false, format!("Signed by {who}, which is not the sender's address ({from_email})"));
+        }
+        (true, format!("Signed by {who} (signature checked)"))
     } else if let Some(k) = &v.signer_key_id {
         (false, format!("Signed with key {k}, which is not in your keyring or does not match"))
     } else {
@@ -110,7 +118,8 @@ impl Shown {
                 Ok((data, sig)) => {
                     content = crate::mime::parse(&data).unwrap_or_else(|| Parsed { text: Some(String::from_utf8_lossy(&data).to_string()), ..Default::default() });
                     content_raw = data;
-                    pgp = Some(match sig.as_ref().map(signer_text) {
+                    let from = outer.from.as_ref().map(|f| f.email.clone()).unwrap_or_default();
+                    pgp = Some(match sig.as_ref().map(|v| signer_text(v, &from)) {
                         Some((ok, t)) => (ok, format!("Encrypted message. {t}.")),
                         None => (true, "Encrypted message, decrypted on this computer.".into()),
                     });
@@ -125,7 +134,7 @@ impl Shown {
                 let publics = crate::keyring::all_public(store);
                 let refs: Vec<&str> = publics.iter().map(|s| s.as_str()).collect();
                 let v = crate::pgp::verify_detached(&entity, &sig, &refs);
-                pgp = Some(signer_text(&v));
+                pgp = Some(signer_text(&v, outer.from.as_ref().map(|f| f.email.as_str()).unwrap_or("")));
             }
         }
         // Inline images become resources of the document.
@@ -398,7 +407,7 @@ impl App {
             self.error("That kind of link is not opened, for safety.");
             return;
         }
-        let mismatch = self.reader.shown.as_ref().and_then(|s| s.prepared.as_ref()).and_then(|p| p.links.iter().find(|l| l.href == url && l.mismatch).map(|l| l.text.clone()));
+        let mismatch = self.reader.shown.as_ref().and_then(|s| s.prepared.as_ref()).and_then(|p| p.mismatch_for(&url).map(|l| l.text.clone()));
         if self.settings.confirm_links || mismatch.is_some() {
             self.modal = Some(Modal::Link { url, mismatch });
         } else {
@@ -1065,4 +1074,22 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         n += 1;
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signer_text;
+    use crate::pgp::Verification;
+
+    #[test]
+    fn signature_from_another_address_is_not_shown_as_good() {
+        let v = Verification { valid: true, signer_key_id: Some("ABCD".into()), signer_fingerprint: None, signer_user: Some("Mallory <mallory@example.test>".into()) };
+        let (ok, text) = signer_text(&v, "ceo@bank.example.test");
+        assert!(!ok, "{text}");
+        assert!(text.contains("not the sender"), "{text}");
+        let (ok, _) = signer_text(&v, "Mallory@Example.test");
+        assert!(ok);
+        let bad = Verification { valid: false, ..v };
+        assert!(!signer_text(&bad, "mallory@example.test").0);
+    }
 }

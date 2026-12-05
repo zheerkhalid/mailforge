@@ -182,6 +182,26 @@ impl Prepared {
     pub fn suspicious_links(&self) -> Vec<&LinkInfo> {
         self.links.iter().filter(|l| l.mismatch).collect()
     }
+
+    /// The suspicious link a click in the viewer went to, if any. The viewer
+    /// reports URLs in normal form ("https://evil.test" becomes
+    /// "https://evil.test/", international names become punycode), so the
+    /// comparison is made on parsed URLs, not on the text in the mail.
+    pub fn mismatch_for(&self, clicked: &str) -> Option<&LinkInfo> {
+        self.links.iter().filter(|l| l.mismatch).find(|l| same_url(&l.href, clicked))
+    }
+}
+
+/// Whether two links lead to the same place once written in normal form.
+pub fn same_url(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a == b {
+        return true;
+    }
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 fn tiny(v: Option<&str>) -> bool {
@@ -200,8 +220,98 @@ fn style_has_tiny(style: &str) -> bool {
         || s.contains("visibility:hidden")
 }
 
-/// Removes `url(...)` (except data:) and `@import` from CSS.
+/// Reads CSS the way a browser tokenises it, as far as the scrubber cares:
+/// comments become a space (they separate tokens), and escapes of letters,
+/// digits, `-` and `_` are resolved, so `\75 rl(` and `u\72l(` are seen as
+/// `url(`. Other escapes are kept as written, so no `<`, quote or backslash
+/// appears that was not in the input.
+fn normalise_css(css: &str) -> String {
+    let chars: Vec<char> = css.chars().collect();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let mut j = i + 2;
+            while j < chars.len() && !(chars[j] == '*' && chars.get(j + 1) == Some(&'/')) {
+                j += 1;
+            }
+            out.push(' ');
+            i = (j + 2).min(chars.len());
+            continue;
+        }
+        if c == '\\' {
+            let mut j = i + 1;
+            let mut hex = String::new();
+            while j < chars.len() && hex.len() < 6 && chars[j].is_ascii_hexdigit() {
+                hex.push(chars[j]);
+                j += 1;
+            }
+            let decoded = if hex.is_empty() {
+                chars.get(i + 1).copied().map(|d| (d, i + 2))
+            } else {
+                // One whitespace after a hex escape belongs to the escape.
+                if j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).map(|d| (d, j))
+            };
+            if let Some((d, next)) = decoded {
+                if d.is_ascii_alphanumeric() || d == '-' || d == '_' {
+                    out.push(d);
+                    i = next;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Empties quoted strings that hold a web address. `image-set("https://…")`
+/// and similar functions load strings as images without `url(`.
+fn scrub_css_strings(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find(['"', '\'']) {
+        let q = rest[start..].chars().next().unwrap_or('"');
+        out.push_str(&rest[..=start]);
+        let body_from = start + 1;
+        let mut end = None;
+        let mut escaped = false;
+        for (k, ch) in rest[body_from..].char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                end = Some(body_from + k);
+                break;
+            }
+        }
+        let Some(end) = end else {
+            out.push_str(&rest[body_from..]);
+            return out;
+        };
+        let body = &rest[body_from..end];
+        let l = body.trim().to_ascii_lowercase();
+        if !(l.contains("://") || l.starts_with("//") || l.starts_with("http:") || l.starts_with("https:") || l.starts_with("ftp:")) {
+            out.push_str(body);
+        }
+        out.push(q);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Removes `url(...)` (except data:), `@import` and web addresses in strings
+/// from CSS. Escapes and comments are resolved first, as a browser would.
 pub fn scrub_css(css: &str) -> String {
+    let css = scrub_css_strings(&normalise_css(css));
+    let css = css.as_str();
     let lower = css.to_ascii_lowercase();
     let mut out = String::with_capacity(css.len());
     let mut i = 0;
@@ -324,7 +434,8 @@ pub fn prepare(html: &str, cid_paths: &HashMap<String, String>, allow_remote: bo
                 _ => Some(value.into()),
             }
         });
-    let mut cleaned = b.clean(html).to_string();
+    let html = limit_nesting(html, MAX_NESTING);
+    let mut cleaned = b.clean(&html).to_string();
     // A second pass on the result: drop 1x1 / hidden images that came
     // through (when remote images are allowed) and collect links.
     let dom = parse_dom(&cleaned);
@@ -385,7 +496,9 @@ fn scrub_style_elements(html: &str) -> String {
         let body_start = open + gt + 1;
         let body_end = lower[body_start..].find("</style").map(|e| body_start + e).unwrap_or(html.len());
         out.push_str(&html[pos..body_start]);
-        out.push_str(&scrub_css(&html[body_start..body_end]));
+        // `<` has no use in CSS; escaping it means nothing in the style text
+        // can ever end the element.
+        out.push_str(&scrub_css(&html[body_start..body_end]).replace('<', "\\3c "));
         pos = body_end;
     }
     out.push_str(&html[pos..]);
@@ -408,17 +521,164 @@ fn collect_tag_names(html: &str) -> HashSet<&'static str> {
     .collect()
 }
 
+/// Deepest element nesting let through to the HTML parser. Browsers stop
+/// nesting at 512; real mail stays far below 100.
+pub const MAX_NESTING: usize = 250;
+
+/// The tree walkers below stop descending past this depth (a second line of
+/// defence; [`limit_nesting`] normally keeps trees far shallower).
+const MAX_WALK_DEPTH: usize = 600;
+
+/// Elements that never contain others.
+const VOID: [&str; 16] = ["area", "base", "basefont", "bgsound", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track"];
+/// Elements that the parser closes by itself when the next one starts, so
+/// they never nest without another element in between.
+const SELF_CLOSING_SIBLINGS: [&str; 22] = [
+    "p", "li", "dt", "dd", "tr", "td", "th", "option", "optgroup", "thead", "tbody", "tfoot",
+    "colgroup", "caption", "rb", "rt", "rp", "rtc", "html", "head", "body", "wbr",
+];
+/// Elements whose content is text up to their end tag.
+const RAW_TEXT: [&str; 10] = ["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"];
+
+/// Leaves out start tags (and their end tags) that would nest elements more
+/// than `max` deep.
+///
+/// Hostile mail can nest hundreds of thousands of elements. The HTML parser
+/// needs time that grows with the square of the depth for that (minutes for
+/// a 1 MB message), and code that walks the tree recursively can run out of
+/// stack and take the whole program down. This linear pass runs before any
+/// parser. It only ever removes tags, never adds markup, so its output is
+/// no less safe than its input; it is sanitised afterwards as usual.
+pub fn limit_nesting(html: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if html.bytes().filter(|b| *b == b'<').nth(max).is_none() {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut stack: Vec<String> = Vec::new();
+    let mut dropped: HashMap<String, usize> = HashMap::new();
+    let mut changed = false;
+    let mut i = 0;
+    let name_end = |from: usize| {
+        let mut j = from;
+        while j < bytes.len() && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>') {
+            j += 1;
+        }
+        j
+    };
+    // The '>' that ends a tag starting at `from`, skipping quoted values.
+    let tag_end = |from: usize| -> Option<usize> {
+        let mut j = from;
+        let mut last = b' ';
+        while j < bytes.len() {
+            let c = bytes[j];
+            if (c == b'"' || c == b'\'') && last == b'=' {
+                let close = bytes[j + 1..].iter().position(|x| *x == c)? + j + 1;
+                j = close + 1;
+                last = c;
+                continue;
+            }
+            if c == b'>' {
+                return Some(j);
+            }
+            if !c.is_ascii_whitespace() {
+                last = c;
+            }
+            j += 1;
+        }
+        None
+    };
+    while i < bytes.len() {
+        let Some(off) = lower[i..].find('<') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        let lt = i + off;
+        out.push_str(&html[i..lt]);
+        let next = lb.get(lt + 1).copied().unwrap_or(0);
+        if lower[lt..].starts_with("<!--") {
+            let end = lower[lt + 4..].find("-->").map(|e| lt + 4 + e + 3).unwrap_or(bytes.len());
+            out.push_str(&html[lt..end]);
+            i = end;
+        } else if next == b'!' || next == b'?' {
+            let end = lower[lt..].find('>').map(|e| lt + e + 1).unwrap_or(bytes.len());
+            out.push_str(&html[lt..end]);
+            i = end;
+        } else if next == b'/' && lb.get(lt + 2).is_some_and(|c| c.is_ascii_alphabetic()) {
+            let ne = name_end(lt + 2);
+            let name = &lower[lt + 2..ne];
+            let end = lower[ne..].find('>').map(|e| ne + e + 1).unwrap_or(bytes.len());
+            if let Some(pos) = stack.iter().rposition(|s| s == name) {
+                stack.truncate(pos);
+                out.push_str(&html[lt..end]);
+            } else if let Some(n) = dropped.get_mut(name).filter(|n| **n > 0) {
+                *n -= 1;
+                changed = true;
+            } else {
+                out.push_str(&html[lt..end]);
+            }
+            i = end;
+        } else if next.is_ascii_alphabetic() {
+            let ne = name_end(lt + 1);
+            let name = lower[lt + 1..ne].to_string();
+            let Some(gt) = tag_end(ne) else {
+                out.push_str(&html[lt..]);
+                break;
+            };
+            let end = gt + 1;
+            if RAW_TEXT.contains(&name.as_str()) {
+                // Copy the element whole: its text is not markup.
+                let close = if name == "plaintext" { None } else { lower[end..].find(&format!("</{name}")).map(|e| end + e) };
+                let stop = close.and_then(|c| lower[c..].find('>').map(|e| c + e + 1)).unwrap_or(bytes.len());
+                out.push_str(&html[lt..stop]);
+                i = stop;
+                continue;
+            }
+            let self_closed = bytes[gt.saturating_sub(1)] == b'/';
+            let foreign = stack.iter().any(|s| s == "svg" || s == "math");
+            let nests = !VOID.contains(&name.as_str())
+                && !SELF_CLOSING_SIBLINGS.contains(&name.as_str())
+                && !(self_closed && foreign);
+            if nests {
+                if stack.len() >= max {
+                    *dropped.entry(name).or_insert(0) += 1;
+                    changed = true;
+                    i = end;
+                    continue;
+                }
+                stack.push(name);
+            }
+            out.push_str(&html[lt..end]);
+            i = end;
+        } else {
+            out.push('<');
+            i = lt + 1;
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(html)
+    }
+}
+
 pub fn parse_dom(html: &str) -> RcDom {
+    let html = limit_nesting(html, MAX_NESTING);
     html5ever::parse_document(RcDom::default(), Default::default())
         .from_utf8()
         .read_from(&mut html.as_bytes())
         .unwrap_or_default()
 }
 
+/// Visits `node` and everything below it in document order, without
+/// recursion.
 fn collect(node: &Handle, f: &mut dyn FnMut(&Handle)) {
-    f(node);
-    for c in node.children.borrow().iter() {
-        collect(c, f);
+    let mut todo = vec![node.clone()];
+    while let Some(n) = todo.pop() {
+        f(&n);
+        todo.extend(n.children.borrow().iter().rev().cloned());
     }
 }
 
@@ -437,7 +697,7 @@ fn node_text(node: &Handle) -> String {
 pub fn to_text(html: &str) -> String {
     let dom = parse_dom(html);
     let mut out = String::new();
-    text_walk(&dom.document, &mut out, false);
+    text_walk(&dom.document, &mut out, false, 0);
     // Tidy blank lines.
     let mut tidy = String::with_capacity(out.len());
     let mut blank = 0;
@@ -457,7 +717,10 @@ pub fn to_text(html: &str) -> String {
     tidy.trim().to_string()
 }
 
-fn text_walk(node: &Handle, out: &mut String, pre: bool) {
+fn text_walk(node: &Handle, out: &mut String, pre: bool, depth: usize) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     match &node.data {
         NodeData::Text { contents } => {
             let t = contents.borrow();
@@ -519,7 +782,7 @@ fn text_walk(node: &Handle, out: &mut String, pre: bool) {
             }
             let is_pre = pre || tag == "pre";
             for c in node.children.borrow().iter() {
-                text_walk(c, out, is_pre);
+                text_walk(c, out, is_pre, depth + 1);
             }
             if tag == "a" {
                 let href = attrs.borrow().iter().find(|a| &*a.name.local == "href").map(|a| a.value.to_string());
@@ -537,7 +800,7 @@ fn text_walk(node: &Handle, out: &mut String, pre: bool) {
         }
         _ => {
             for c in node.children.borrow().iter() {
-                text_walk(c, out, pre);
+                text_walk(c, out, pre, depth + 1);
             }
         }
     }
@@ -677,7 +940,7 @@ impl Builder {
 pub fn blocks(html: &str) -> Vec<Block> {
     let dom = parse_dom(html);
     let mut b = Builder { blocks: Vec::new(), cur: None };
-    block_walk(&dom.document, &mut b, &Style::default(), &mut Vec::new());
+    block_walk(&dom.document, &mut b, &Style::default(), &mut Vec::new(), 0);
     b.flush();
     if b.blocks.len() > 5000 {
         b.blocks.truncate(5000);
@@ -685,7 +948,10 @@ pub fn blocks(html: &str) -> Vec<Block> {
     b.blocks
 }
 
-fn block_walk(node: &Handle, b: &mut Builder, st: &Style, lists: &mut Vec<(bool, u32)>) {
+fn block_walk(node: &Handle, b: &mut Builder, st: &Style, lists: &mut Vec<(bool, u32)>, depth: usize) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     match &node.data {
         NodeData::Text { contents } => b.text(&contents.borrow(), st),
         NodeData::Element { name, attrs, .. } => {
@@ -754,7 +1020,7 @@ fn block_walk(node: &Handle, b: &mut Builder, st: &Style, lists: &mut Vec<(bool,
                     s.indent = s.indent.saturating_add(1);
                     b.flush();
                     for c in node.children.borrow().iter() {
-                        block_walk(c, b, &s, lists);
+                        block_walk(c, b, &s, lists, depth + 1);
                     }
                     lists.pop();
                     b.flush();
@@ -794,7 +1060,7 @@ fn block_walk(node: &Handle, b: &mut Builder, st: &Style, lists: &mut Vec<(bool,
                 _ => {}
             }
             for c in node.children.borrow().iter() {
-                block_walk(c, b, &s, lists);
+                block_walk(c, b, &s, lists, depth + 1);
             }
             if matches!(
                 tag,
@@ -806,7 +1072,7 @@ fn block_walk(node: &Handle, b: &mut Builder, st: &Style, lists: &mut Vec<(bool,
         }
         _ => {
             for c in node.children.borrow().iter() {
-                block_walk(c, b, st, lists);
+                block_walk(c, b, st, lists, depth + 1);
             }
         }
     }
@@ -945,6 +1211,111 @@ mod tests {
         assert!(scrub_css("background:url('data:image/png;base64,AA')").contains("data:image"));
         let p = prep(r#"<div style="background-image: url(https://t.test/b.png)">x</div><style>@import url(https://t.test/c.css); .a{background:url(https://t.test/d.png)}</style>"#, false);
         assert!(!p.html.contains("t.test"), "{}", p.html);
+    }
+
+    #[test]
+    fn css_escapes_comments_and_image_set_cannot_reach_the_network() {
+        // Escaped letters still make a url( token in a browser.
+        for css in [
+            r"background:\75 rl(https://t.test/a.png)",
+            r"background:\75rl(https://t.test/a.png)",
+            r"background:u\72 l(https://t.test/a.png)",
+            r"background:\55\52\4c(https://t.test/a.png)",
+            r"background:/**/url(https://t.test/a.png)",
+            r"@\69mport 'https://t.test/x.css';",
+            r#"background-image:image-set("https://t.test/a.png" 1x)"#,
+            r#"background-image:-webkit-image-set('//t.test/a.png' 1x)"#,
+            r"width:e\78pression(alert(1))",
+        ] {
+            let out = scrub_css(css);
+            assert!(!out.contains("t.test") && !out.to_ascii_lowercase().contains("expression("), "{css} -> {out}");
+        }
+        // Ordinary CSS and data: images are left alone.
+        assert_eq!(scrub_css("color:#123; font-family:'Segoe UI'"), "color:#123; font-family:'Segoe UI'");
+        assert!(scrub_css("background:url(data:image/png;base64,AA)").contains("data:image/png"));
+        let p = prep(r#"<div style="background:\75 rl(https://t.test/b.png)">x</div><style>.a{background:\000075rl(https://t.test/d.png)} .b{background-image:image-set("https://t.test/e.png" 1x)}</style>"#, true);
+        assert!(!p.html.contains("t.test"), "{}", p.html);
+    }
+
+    #[test]
+    fn style_text_cannot_end_the_style_element() {
+        // An escaped letter or a comment must not turn into a real </style>.
+        for body in [r"</\73 tyle><img src=https://t.test/x.png>", r"</*x*/style><img src=https://t.test/y.png>"] {
+            let p = prep(&format!("<style>{body}</style><p>after</p>"), true);
+            let lower = p.html.to_ascii_lowercase();
+            assert_eq!(lower.matches("</style").count(), 1, "{}", p.html);
+            assert!(!lower.contains("<img"), "{}", p.html);
+        }
+        // "<style" inside an attribute is not a style element.
+        let p = prep(r#"<p title="<style>">a <b>b</b> url(https://t.test/z) c</p>"#, false);
+        assert!(p.html.contains("<b>b</b>"), "{}", p.html);
+    }
+
+    #[test]
+    fn other_hostile_markup_is_removed() {
+        let p = prep(r#"<meta http-equiv="refresh" content="0;url=https://t.test/"><base href="https://t.test/"><svg onload="x()"><image href="https://t.test/s.png"/></svg><math><mi xlink:href="javascript:alert(1)">x</mi></math><a href="data:text/html,<script>alert(1)</script>">d</a><a href="vbscript:x">v</a><img src="javascript:alert(1)"><img srcset="https://t.test/1.png 1x"><link rel=stylesheet href="https://t.test/s.css"><video poster="https://t.test/p.png"></video><input type=image src="https://t.test/i.png"><body background="https://t.test/bg.png"><table background="https://t.test/tb.png"><tr><td background="https://t.test/td.png">c</td></tr></table>"#, true);
+        let lower = p.html.to_ascii_lowercase();
+        for bad in ["refresh", "<base", "<svg", "<math", "javascript:", "vbscript:", "srcset", "<link", "<video", "<input", "background=", "onload", "t.test"] {
+            assert!(!lower.contains(bad), "{bad} in {}", p.html);
+        }
+    }
+
+    #[test]
+    fn mismatched_link_is_found_in_normal_form() {
+        // The viewer reports "https://evil.test/login" for href "HTTPS://Evil.test:443/login",
+        // and punycode for international names.
+        let p = prep(r#"<a href="HTTPS://Evil.test:443/login">https://www.bank.example.test/</a><a href="https://bаnk.test">https://bank.test</a>"#, false);
+        assert!(p.mismatch_for("https://evil.test/login").is_some());
+        let puny = url::Url::parse("https://bаnk.test").unwrap().to_string();
+        assert!(puny.contains("xn--"), "{puny}");
+        assert!(p.mismatch_for(&puny).is_some(), "{:?}", p.links);
+        assert!(p.mismatch_for("https://www.bank.example.test/").is_none());
+    }
+
+    #[test]
+    fn deep_nesting_is_quick_and_does_not_crash() {
+        let n = 200_000;
+        let shapes = [
+            format!("{}x{}", "<div>".repeat(n), "</div>".repeat(n)),
+            format!("{}x", "<div>".repeat(n)),
+            format!("{}x", "<div></span>".repeat(n)),
+            format!("{}x", "<div/>".repeat(n)),
+            format!("{}x", "<b><i><u><font><span>".repeat(n / 5)),
+            format!("{}x", "<table><tr><td>".repeat(n / 3)),
+            format!("{}x", "<ul><li>".repeat(n / 2)),
+            format!("{}x", "<blockquote>".repeat(n)),
+            format!("{}x", "<a href=\"https://x.test\">".repeat(n / 4)),
+            format!("{}x", "<svg><g>".repeat(n / 2)),
+        ];
+        for html in shapes {
+            let head = html[..40].to_string();
+            let t = std::time::Instant::now();
+            // 1 MB: the size of the main thread's stack on Windows.
+            let h = std::thread::Builder::new()
+                .stack_size(1024 * 1024)
+                .spawn(move || {
+                    let p = prepare(&html, &HashMap::new(), false);
+                    let _ = blocks(&p.html);
+                    let _ = to_text(&p.html);
+                    let _ = to_text(&html);
+                    p.html.len()
+                })
+                .unwrap();
+            assert!(h.join().is_ok(), "stack overflow on {head}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "{head}: {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn nesting_limit_keeps_ordinary_mail_intact() {
+        let mail = r#"<html><head><style>p{color:red}</style></head><body><table><tr><td><p>One<p>Two<ul><li>a<li>b</ul><br><img src="cid:x"></td></tr></table><!-- <div><div> --><script>if (a<b) {}</script></body></html>"#;
+        assert_eq!(limit_nesting(mail, 3), mail);
+        let deep = format!("{}x{}", "<div>".repeat(10), "</div>".repeat(10));
+        let limited = limit_nesting(&deep, 4);
+        assert_eq!(limited, format!("{}x{}", "<div>".repeat(4), "</div>".repeat(4)));
+        // Text with a lone "<" and an attribute holding ">" pass unchanged.
+        let odd = format!("{}a < b <p title=\"x>y\">t</p>", "<i>".repeat(3));
+        assert_eq!(limit_nesting(&odd, 3), odd);
     }
 
     #[test]

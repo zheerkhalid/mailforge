@@ -668,6 +668,15 @@ fn from_guesses(net: &dyn Net, addr: &Addr) -> Option<Discovered> {
     finish(d)
 }
 
+/// Whether every server found is `dom` itself or a name under it.
+fn servers_under(d: &Discovered, dom: &str) -> bool {
+    let dom = dom.trim_end_matches('.').to_ascii_lowercase();
+    d.incoming.iter().chain(d.outgoing.iter()).all(|s| {
+        let h = s.host.trim_end_matches('.').to_ascii_lowercase();
+        h == dom || h.ends_with(&format!(".{dom}"))
+    })
+}
+
 /// Finds server settings for `email`, trying each source in the order given
 /// in the module documentation. User names default to the full address.
 pub fn discover(email: &str, net: &dyn Net) -> Result<Discovered, String> {
@@ -683,12 +692,21 @@ pub fn discover(email: &str, net: &dyn Net) -> Result<Discovered, String> {
     let q: String = url::form_urlencoded::byte_serialize(addr.email.as_bytes()).collect();
     let tries = [
         (format!("https://autoconfig.{dom}/mail/config-v1.1.xml?emailaddress={q}"), Source::Provider),
-        (format!("http://autoconfig.{dom}/mail/config-v1.1.xml?emailaddress={q}"), Source::Provider),
+        // Unencrypted: the address is not sent, and the answer is only used
+        // if every server is under the mail domain (see below).
+        (format!("http://autoconfig.{dom}/mail/config-v1.1.xml"), Source::Provider),
         (format!("https://{dom}/.well-known/autoconfig/mail/config-v1.1.xml"), Source::WellKnown),
         (format!("https://autoconfig.thunderbird.net/v1.1/{dom}"), Source::Ispdb),
     ];
     for (url, source) in &tries {
         if let Some(d) = fetch_config(net, url, &addr, *source) {
+            // Anyone on the network can answer a plain http request and send
+            // the password to a server of their choosing (with a valid
+            // certificate for it). Only trust such an answer when it points
+            // at the provider's own domain.
+            if url.starts_with("http://") && !servers_under(&d, &dom) {
+                continue;
+            }
             return Ok(d);
         }
     }
@@ -1143,11 +1161,29 @@ mod tests {
             net.log(),
             vec![
                 "GET https://autoconfig.example.test/mail/config-v1.1.xml?emailaddress=ann%40example.test",
-                "GET http://autoconfig.example.test/mail/config-v1.1.xml?emailaddress=ann%40example.test",
+                "GET http://autoconfig.example.test/mail/config-v1.1.xml",
                 "GET https://example.test/.well-known/autoconfig/mail/config-v1.1.xml",
                 "GET https://autoconfig.thunderbird.net/v1.1/example.test",
             ]
         );
+    }
+
+    /// A plain http answer is used only when it points at the mail domain:
+    /// anyone on the network can forge one.
+    #[test]
+    fn plain_http_autoconfig_cannot_send_the_account_elsewhere() {
+        let mut net = MockNet::default();
+        net.pages.insert("http://autoconfig.example.test/mail/config-v1.1.xml".into(), moz_for("evil"));
+        net.pages.insert("https://autoconfig.thunderbird.net/v1.1/example.test".into(), moz_for("ispdb"));
+        let d = discover("ann@example.test", &net).unwrap();
+        assert_eq!(d.incoming[0].host, "ispdb.imap.test", "the forged http answer was ignored");
+        assert!(net.log().iter().all(|l| !(l.starts_with("GET http://") && l.contains("ann"))), "address not sent in clear text");
+
+        let mut net = MockNet::default();
+        let own = moz_for("x").replace("x.imap.test", "imap.example.test").replace("x.smtp.test", "smtp.example.test");
+        net.pages.insert("http://autoconfig.example.test/mail/config-v1.1.xml".into(), own);
+        let d = discover("ann@example.test", &net).unwrap();
+        assert_eq!(d.incoming[0].host, "imap.example.test");
     }
 
     #[test]

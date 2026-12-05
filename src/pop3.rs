@@ -64,6 +64,10 @@ impl Client {
         c.ok_line()?;
         if server.security == Security::StartTls {
             c.cmd("STLS")?;
+            // Data after the +OK came before encryption: possibly injected.
+            if !c.r.buffer().is_empty() {
+                return Err("The server sent unexpected data before encryption started. The connection was closed for safety.".to_string().into());
+            }
             let Conn::Plain(tcp) = std::mem::replace(&mut c.r, BufReader::new(Conn::Closed)).into_inner() else {
                 return Err("STLS failed.".to_string().into());
             };

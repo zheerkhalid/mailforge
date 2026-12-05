@@ -329,6 +329,10 @@ CREATE INDEX IF NOT EXISTS msg_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS msg_msgid ON messages(account_id, msgid);
 CREATE INDEX IF NOT EXISTS msg_date ON messages(date DESC);
 CREATE INDEX IF NOT EXISTS msg_from ON messages(from_addr);
+CREATE TABLE IF NOT EXISTS msg_refs (account_id INTEGER NOT NULL, ref TEXT NOT NULL, message_id INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS msg_refs_ref ON msg_refs(account_id, ref);
+CREATE INDEX IF NOT EXISTS msg_refs_msg ON msg_refs(message_id);
+CREATE TRIGGER IF NOT EXISTS msg_refs_gone AFTER DELETE ON messages BEGIN DELETE FROM msg_refs WHERE message_id=old.id; END;
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body, files, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS ops (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL,
   created INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');
@@ -429,8 +433,43 @@ impl Store {
         )
         .map_err(e)?;
         conn.execute_batch(SCHEMA).map_err(e)?;
-        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '1')", []).map_err(e)?;
-        Ok(Store { conn, dir: dir.to_path_buf() })
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '2')", []).map_err(e)?;
+        let store = Store { conn, dir: dir.to_path_buf() };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Brings a database made by an older version up to date.
+    fn migrate(&self) -> Result<(), String> {
+        let version: i64 = self.get_meta("schema").and_then(|v| v.parse().ok()).unwrap_or(1);
+        if version < 2 {
+            // 1.0.1: the references of every message, for threading without
+            // scanning the whole mailbox for each new message.
+            self.conn.execute_batch("BEGIN").map_err(e)?;
+            let rows: Vec<(i64, i64, String, String)> = {
+                let mut st = self.conn.prepare("SELECT id, account_id, in_reply_to, refs FROM messages").map_err(e)?;
+                let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(e)?;
+                r.flatten().collect()
+            };
+            for (id, account, irt, refs) in rows {
+                self.add_refs(id, account, irt.split_whitespace().chain(refs.split_whitespace()))?;
+            }
+            self.conn.execute("UPDATE meta SET value='2' WHERE key='schema'", []).map_err(e)?;
+            self.conn.execute_batch("COMMIT").map_err(e)?;
+        }
+        Ok(())
+    }
+
+    fn add_refs<'a>(&self, id: i64, account_id: i64, refs: impl Iterator<Item = &'a str>) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for r in refs.map(str::trim).filter(|r| !r.is_empty()) {
+            if seen.insert(r) {
+                self.conn
+                    .execute("INSERT INTO msg_refs(account_id, ref, message_id) VALUES(?1, ?2, ?3)", params![account_id, r, id])
+                    .map_err(e)?;
+            }
+        }
+        Ok(())
     }
 
     /// A store in memory with its files in a temporary folder (tests, demo).
@@ -720,6 +759,7 @@ impl Store {
             )
             .map_err(e)?;
         let id = self.conn.last_insert_rowid();
+        self.add_refs(id, m.account_id, parsed.in_reply_to.iter().chain(parsed.references.iter()).map(String::as_str))?;
         self.assign_thread(id, m.account_id, &parsed)?;
         self.index(id, &parsed, m.full)?;
         Ok((id, true))
@@ -796,13 +836,15 @@ impl Store {
         self.conn.execute("UPDATE messages SET thread_id=?1 WHERE id=?2", params![thread, id]).map_err(e)?;
         // Replies that arrived before this message: bring their threads in.
         if !p.message_id.is_empty() {
-            let pattern = format!("%{}%", p.message_id.replace('%', "").replace('_', ""));
             let others: Vec<i64> = {
                 let mut st = self
                     .conn
-                    .prepare("SELECT DISTINCT thread_id FROM messages WHERE account_id=?1 AND thread_id<>?2 AND (in_reply_to LIKE ?3 OR refs LIKE ?3)")
+                    .prepare(
+                        "SELECT DISTINCT m.thread_id FROM msg_refs r JOIN messages m ON m.id=r.message_id
+                         WHERE r.account_id=?1 AND r.ref=?3 AND m.thread_id<>?2",
+                    )
                     .map_err(e)?;
-                let rows = st.query_map(params![account_id, thread, pattern], |r| r.get(0)).map_err(e)?;
+                let rows = st.query_map(params![account_id, thread, p.message_id], |r| r.get(0)).map_err(e)?;
                 rows.flatten().collect()
             };
             for t in others {
@@ -1048,10 +1090,14 @@ impl Store {
         let w = self.view_where(view, quick, &mut args);
         let sql = if threads {
             format!(
-                "SELECT {SUMMARY_COLS}, t.n, t.u FROM messages m JOIN (
-                   SELECT m.thread_id AS tid, max(m.date) AS d, count(*) AS n, sum(m.flags&1=0) AS u, max(m.id) AS mid FROM messages m WHERE {w} GROUP BY m.thread_id
-                 ) t ON m.id = (SELECT m2.id FROM messages m2 WHERE m2.thread_id=t.tid AND m2.date=t.d AND m2.hidden=0 ORDER BY m2.id DESC LIMIT 1)
-                 ORDER BY t.d DESC LIMIT {limit}"
+                // The newest `limit` conversations first, then one row each.
+                // (Joining every message against every conversation made this
+                // take minutes on a 100 000-message mailbox.)
+                "SELECT {SUMMARY_COLS}, t.n, t.u FROM (
+                   SELECT m.thread_id AS tid, max(m.date) AS d, count(*) AS n, sum(m.flags&1=0) AS u FROM messages m WHERE {w}
+                   GROUP BY m.thread_id ORDER BY d DESC LIMIT {limit}
+                 ) t CROSS JOIN messages m ON m.id = (SELECT m2.id FROM messages m2 WHERE m2.thread_id=t.tid AND +m2.date=t.d AND m2.hidden=0 ORDER BY m2.id DESC LIMIT 1)
+                 ORDER BY t.d DESC"
             )
         } else {
             format!("SELECT {SUMMARY_COLS}, 1, (m.flags&1=0) FROM messages m WHERE {w} ORDER BY m.date DESC, m.id DESC LIMIT {limit}")
@@ -1424,6 +1470,29 @@ mod tests {
         let flat = s.list(&View::Folder(inbox), QuickFilter::default(), false, 100);
         assert_eq!(flat.len(), 3);
         let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// A 1.0.0 database (no reference table) is brought up to date on open,
+    /// and threading of late-arriving originals still works afterwards.
+    #[test]
+    fn migrates_a_version_1_database() {
+        let s = Store::open_temp("migrate").unwrap();
+        let inbox = s.upsert_folder(1, "INBOX", "/", Role::Inbox, false).unwrap();
+        let reply = add(&s, inbox, 1, &msg("r@x", "Re: Plan", "In-Reply-To: <root@x>\r\n", "ok"));
+        s.conn.execute_batch("DELETE FROM msg_refs; UPDATE meta SET value='1' WHERE key='schema';").unwrap();
+        let dir = s.dir.clone();
+        drop(s);
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.get_meta("schema").as_deref(), Some("2"));
+        let n: i64 = s.conn.query_row("SELECT count(*) FROM msg_refs", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let root = add(&s, inbox, 2, &msg("root@x", "Plan", "", "the plan"));
+        assert_eq!(s.summary(reply).unwrap().thread_id, s.summary(root).unwrap().thread_id);
+        // Deleting a message drops its references.
+        s.delete_message(reply).unwrap();
+        let n: i64 = s.conn.query_row("SELECT count(*) FROM msg_refs", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

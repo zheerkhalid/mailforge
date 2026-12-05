@@ -10,6 +10,7 @@ An email program for Windows, written in **Rust**.
 MailForge reads and sends mail from any provider that offers IMAP or POP3 and SMTP. It keeps a copy on your PC that you can search instantly, blocks tracking pictures and checks senders. Kurdish, Arabic and other right-to-left text is shown with joined letters and in the right order.
 
 <p>
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-14B8A6?style=for-the-badge" />
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
@@ -21,7 +22,7 @@ MailForge reads and sends mail from any provider that offers IMAP or POP3 and SM
   <img alt="OpenPGP" src="https://img.shields.io/badge/OpenPGP-sign%20%2B%20encrypt-3B82F6?style=flat-square" />
   <img alt="Right to left" src="https://img.shields.io/badge/Kurdish%20%2F%20Arabic-right%20to%20left-8B5CF6?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-196%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-211%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 

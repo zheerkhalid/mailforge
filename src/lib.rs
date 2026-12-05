@@ -15,5 +15,6 @@ pub mod oauth;
 pub mod search;
 pub mod store;
 pub mod sys;
+pub mod testserver;
 pub mod util;
 pub mod vcard;

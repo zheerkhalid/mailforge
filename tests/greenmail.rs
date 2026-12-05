@@ -79,7 +79,7 @@ fn greenmail_round_trip() {
     assert!(parsed.text.unwrap().contains("سڵاو Bob"));
 
     // Search finds it in Kurdish and English.
-    assert_eq!(store.list(&View::Search("هەفتانە".into()), Default::default(), false, 10).len(), 1);
+    assert_eq!(store.list(&View::Search(format!("هەفتانە {tag}")), Default::default(), false, 10).len(), 1);
     assert_eq!(store.list(&View::Search(format!("weekly {tag}")), Default::default(), false, 10).len(), 1);
 
     // Flags, a reply, a move and a delete, all through the server.

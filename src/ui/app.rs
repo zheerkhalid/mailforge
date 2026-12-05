@@ -1359,6 +1359,7 @@ impl App {
             self.last_tray_unread = unread;
             if let Some(d) = &self.desktop {
                 d.set_tray_tooltip(&if unread > 0 { format!("MailForge: {unread} unread") } else { "MailForge".into() });
+                d.set_tray_badge(unread.max(0) as u32);
             }
         }
     }

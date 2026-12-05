@@ -12,3 +12,5 @@ pub mod search;
 pub mod store;
 pub mod sys;
 pub mod util;
+pub mod autoconfig;
+pub mod oauth;

@@ -3,10 +3,13 @@
 //! The logic lives in this library so that it can be tested; `main.rs` only
 //! parses the command line and opens the window.
 pub mod account;
+pub mod backup;
 pub mod html;
 pub mod imap;
+pub mod import;
 pub mod mime;
 pub mod search;
 pub mod store;
 pub mod sys;
 pub mod util;
+pub mod ui;

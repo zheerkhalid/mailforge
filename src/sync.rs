@@ -1114,7 +1114,15 @@ fn worker_loop(dir: &Path, account_id: i64, rx: Receiver<Command>, poke: Arc<Ato
             let max = until_full.clamp(Duration::from_secs(5), Duration::from_secs(25 * 60));
             let idle_result = if account.sync.idle && client.has("IDLE") {
                 match store.folder_by_role(account.id, Role::Inbox) {
-                    Some(inbox) => client.select(&raw_name(&store, &inbox), None, false).map_err(SyncError::from).and_then(|_| client.idle(max, &poke).map_err(SyncError::from)),
+                    Some(inbox) => client.select(&raw_name(&store, &inbox), None, false).map_err(SyncError::from).and_then(|sel| {
+                        // Mail that arrived between the sync and now.
+                        let fresh = store.folder(inbox.id).unwrap_or(inbox);
+                        if sel.uidnext > 0 && sel.uidnext as i64 != fresh.uidnext {
+                            Ok(IdleEnd::Changed)
+                        } else {
+                            client.idle(max, &poke).map_err(SyncError::from)
+                        }
+                    }),
                     None => Ok(if wait(&poke, &stop, max) { IdleEnd::Stopped } else { IdleEnd::Timeout }),
                 }
             } else {

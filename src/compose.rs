@@ -341,8 +341,12 @@ fn build_inner(draft: &Draft, account: &Account, now: i64, pgp: Option<PgpParts>
     mb = mb.text_body(text);
     if let Some(h) = &draft.html {
         let dir = if draft.rtl { " dir=\"rtl\"" } else { "" };
+        let (h, inline) = inline_images(h, &domain);
         let doc = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body{dir}>{h}</body></html>");
         mb = mb.html_body(doc);
+        for (cid, mime, bytes) in inline {
+            mb = mb.inline(mime, cid, bytes);
+        }
     }
     for a in &draft.attachments {
         let bytes = std::fs::read(&a.path).map_err(|e| format!("Could not read the attachment \"{}\": {e}", a.name))?;
@@ -354,6 +358,26 @@ fn build_inner(draft: &Draft, account: &Account, now: i64, pgp: Option<PgpParts>
     }
     let recipients: Vec<String> = to.iter().chain(cc.iter()).chain(bcc.iter()).map(|m| m.email.clone()).collect();
     Ok(Built { raw, message_id, recipients, from: id.email.clone() })
+}
+
+/// Pasted images arrive as `data:` URLs; mail services strip those, so they
+/// become inline parts referenced by `cid:`.
+pub fn inline_images(html: &str, domain: &str) -> (String, Vec<(String, String, Vec<u8>)>) {
+    use base64::Engine;
+    let re = regex::Regex::new(r#"src\s*=\s*["']data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=\s]+)["']"#).expect("regex");
+    let mut parts = Vec::new();
+    let out = re.replace_all(html, |c: &regex::Captures| {
+        let data: String = c[2].chars().filter(|ch| !ch.is_whitespace()).collect();
+        match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => {
+                let cid = format!("img{}.{}@{}", parts.len() + 1, crate::util::random_hex(6), if domain.is_empty() { "mailforge.invalid" } else { domain });
+                parts.push((cid.clone(), c[1].to_string(), bytes));
+                format!("src=\"cid:{cid}\"")
+            }
+            Err(_) => String::from("src=\"\""),
+        }
+    });
+    (out.to_string(), parts)
 }
 
 fn normalize_newlines(s: &str) -> String {
@@ -581,6 +605,20 @@ mod tests {
         assert!(mentions_attachment("الملف المرفق"));
         assert!(!mentions_attachment("Thanks!\n\nOn Mon, Bob wrote:\n> see attached"));
         assert!(!mentions_attachment("No files here."));
+    }
+
+    #[test]
+    fn pasted_images_become_inline_parts() {
+        let (html, parts) = inline_images("<p>x<img src=\"data:image/png;base64,iVBORw0KGgo=\"></p>", "example.test");
+        assert_eq!(parts.len(), 1);
+        assert!(html.contains("src=\"cid:img1."), "{html}");
+        let mut d = new_draft(&acct(), 0);
+        d.to = "bob@example.test".into();
+        d.html = Some("<p>see <img src=\"data:image/png;base64,iVBORw0KGgo=\"></p>".into());
+        let b = build(&d, &acct(), 0, None).unwrap();
+        let text = String::from_utf8_lossy(&b.raw);
+        assert!(!text.contains("data:image"));
+        assert!(text.contains("Content-ID: <img1."), "{text}");
     }
 
     #[test]

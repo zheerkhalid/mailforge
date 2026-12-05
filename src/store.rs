@@ -1181,7 +1181,7 @@ impl Store {
         }
         let like = format!("%{}%", p.replace('%', ""));
         let mut out: Vec<(String, String)> = Vec::new();
-        let mut push = |name: String, email: String, out: &mut Vec<(String, String)>| {
+        let push = |name: String, email: String, out: &mut Vec<(String, String)>| {
             if !out.iter().any(|(_, e)| e.eq_ignore_ascii_case(&email)) && out.len() < limit {
                 out.push((name, email));
             }

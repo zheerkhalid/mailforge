@@ -76,7 +76,11 @@ fn transport(server: &Server, creds: &Credentials) -> Result<SmtpTransport, Send
 fn classify(e: lettre::transport::smtp::Error) -> SendError {
     let text = e.to_string();
     let lower = text.to_lowercase();
-    if lower.contains("535") || lower.contains("534") || lower.contains("authentication") || lower.contains("credentials") {
+    if lower.contains("535") || lower.contains("534") || lower.contains("authentication") || lower.contains("credentials")
+        // A refused XOAUTH2 token comes back as a 334 error challenge, which
+        // lettre reports as an unexpected challenge.
+        || lower.contains("does not expect a challenge")
+    {
         return SendError { kind: SendErrorKind::Auth, message: format!("The outgoing server refused the sign-in: {text}") };
     }
     if e.is_permanent() {
@@ -169,7 +173,10 @@ mod tests {
         let creds = Credentials::OAuth { user: "alice@example.test".into(), token: "tok-123".into() };
         send(&local(srv.smtp_port), &creds, "alice@example.test", &["bob@example.test".into()], b"Subject: x\r\n\r\nx").expect("xoauth2");
         let bad = Credentials::OAuth { user: "alice@example.test".into(), token: "expired".into() };
-        assert_eq!(send(&local(srv.smtp_port), &bad, "alice@example.test", &["bob@example.test".into()], b"Subject: x\r\n\r\nx").unwrap_err().kind, SendErrorKind::Auth);
+        let e = send(&local(srv.smtp_port), &bad, "alice@example.test", &["bob@example.test".into()], b"Subject: x
+
+x").unwrap_err();
+        assert_eq!(e.kind, SendErrorKind::Auth, "{e}");
     }
 
     #[test]

@@ -4,3 +4,5 @@
 //! parses the command line and opens the window.
 pub mod sys;
 pub mod util;
+pub mod autoconfig;
+pub mod oauth;

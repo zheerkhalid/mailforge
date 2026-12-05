@@ -1904,42 +1904,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "letterforge"
-version = "1.0.0"
-dependencies = [
- "ammonia",
- "argon2",
- "base64 0.22.1",
- "eframe",
- "embed-resource",
- "getrandom 0.2.17",
- "html5ever",
- "image",
- "lettre",
- "mail-builder",
- "mail-parser",
- "markup5ever_rcdom",
- "native-tls",
- "pgp",
- "quick-xml 0.37.5",
- "rand",
- "raw-window-handle",
- "regex",
- "rfd",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tiny-skia",
- "ureq",
- "url",
- "webview2-com",
- "windows",
- "zip",
-]
-
-[[package]]
 name = "lettre"
 version = "0.11.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2057,6 +2021,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
 dependencies = [
  "hashify",
+]
+
+[[package]]
+name = "mailforge"
+version = "1.0.0"
+dependencies = [
+ "ammonia",
+ "argon2",
+ "base64 0.22.1",
+ "eframe",
+ "embed-resource",
+ "getrandom 0.2.17",
+ "html5ever",
+ "image",
+ "lettre",
+ "mail-builder",
+ "mail-parser",
+ "markup5ever_rcdom",
+ "native-tls",
+ "pgp",
+ "quick-xml 0.37.5",
+ "rand",
+ "raw-window-handle",
+ "regex",
+ "rfd",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tiny-skia",
+ "ureq",
+ "url",
+ "webview2-com",
+ "windows",
+ "zip",
 ]
 
 [[package]]

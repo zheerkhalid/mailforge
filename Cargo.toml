@@ -1,19 +1,19 @@
 [package]
-name = "letterforge"
+name = "mailforge"
 version = "1.0.0"
 edition = "2021"
 description = "A private, local-first email client for Windows: IMAP, SMTP, OpenPGP and proper right-to-left text"
 authors = ["Zheer Khalid (https://zheer.dev)"]
 homepage = "https://zheer.dev"
-repository = "https://github.com/zheerkhalid/letterforge"
+repository = "https://github.com/zheerkhalid/mailforge"
 license = "MIT"
 
 [lib]
-name = "letterforge"
+name = "mailforge"
 path = "src/lib.rs"
 
 [[bin]]
-name = "LetterForge"
+name = "MailForge"
 path = "src/main.rs"
 # All tests live in the library and in tests/.
 test = false

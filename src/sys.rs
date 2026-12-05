@@ -1,4 +1,4 @@
-//! Thin wrappers over the Win32 calls LetterForge needs: paths, the shell,
+//! Thin wrappers over the Win32 calls MailForge needs: paths, the shell,
 //! DPAPI for secrets, the Mark of the Web, the console and the time zone.
 
 use std::path::{Path, PathBuf};
@@ -21,17 +21,17 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// `%LOCALAPPDATA%\LetterForge`: the database, the mail files and settings.
+/// `%LOCALAPPDATA%\MailForge`: the database, the mail files and settings.
 ///
-/// `LETTERFORGE_DATA` overrides the location (tests, portable use).
+/// `MAILFORGE_DATA` overrides the location (tests, portable use).
 pub fn app_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LETTERFORGE_DATA").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os("MAILFORGE_DATA").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("LetterForge")
+        .join("MailForge")
 }
 
 /// Seconds to add to UTC to get local time, right now.

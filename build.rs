@@ -1,4 +1,4 @@
-//! Build script: renders the LetterForge icon (vector, via tiny-skia) into a
+//! Build script: renders the MailForge icon (vector, via tiny-skia) into a
 //! multi-size .ico and a PNG for the window, then embeds the icon, manifest
 //! and version info.
 
@@ -129,11 +129,11 @@ fn write_ico(path: &PathBuf, sizes: &[u32]) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let ico = out.join("letterforge.ico");
+    let ico = out.join("mailforge.ico");
     write_ico(&ico, &[16, 20, 24, 32, 40, 48, 64, 256]);
     let png = render_icon(256);
     fs::write(out.join("icon-256.png"), &png).expect("write png");
-    let docs_png = PathBuf::from("docs/assets/letterforge-icon.png");
+    let docs_png = PathBuf::from("docs/assets/mailforge-icon.png");
     if fs::read(&docs_png).ok().as_deref() != Some(&png[..]) {
         let _ = fs::create_dir_all("docs/assets");
         let _ = fs::write(&docs_png, &png);
@@ -154,11 +154,11 @@ fn main() {
         parts.get(2).copied().unwrap_or(0),
     );
     let ver4 = format!("{ma}.{mi}.{pa}.0");
-    println!("cargo:rerun-if-changed=res/letterforge.manifest.in");
-    let manifest = fs::read_to_string("res/letterforge.manifest.in")
+    println!("cargo:rerun-if-changed=res/mailforge.manifest.in");
+    let manifest = fs::read_to_string("res/mailforge.manifest.in")
         .expect("manifest")
         .replace("@VERSION4@", &ver4);
-    let manifest_path = out.join("letterforge.manifest");
+    let manifest_path = out.join("mailforge.manifest");
     fs::write(&manifest_path, manifest).expect("write manifest");
     let esc = |p: &PathBuf| p.display().to_string().replace('\\', "\\\\");
     let rc = format!(
@@ -176,12 +176,12 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "Zheer Khalid (zheer.dev)"
-      VALUE "FileDescription", "LetterForge email client"
+      VALUE "FileDescription", "MailForge email client"
       VALUE "FileVersion", "{ver}"
-      VALUE "InternalName", "LetterForge"
+      VALUE "InternalName", "MailForge"
       VALUE "LegalCopyright", "Copyright (c) 2026 Zheer Khalid. MIT License."
-      VALUE "OriginalFilename", "LetterForge.exe"
-      VALUE "ProductName", "LetterForge"
+      VALUE "OriginalFilename", "MailForge.exe"
+      VALUE "ProductName", "MailForge"
       VALUE "ProductVersion", "{ver}"
     END
   END
@@ -194,7 +194,7 @@ END
         ico = esc(&ico),
         manifest = esc(&manifest_path),
     );
-    let rc_path = out.join("letterforge.rc");
+    let rc_path = out.join("mailforge.rc");
     fs::write(&rc_path, rc).expect("write rc");
     embed_resource::compile(&rc_path, embed_resource::NONE);
     println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");

@@ -1,6 +1,7 @@
 //! Colours, fonts and icon glyphs.
 
 use crate::settings::ThemeChoice;
+#[allow(unused_imports)]
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
     Theme, ThemePreference, Visuals,
@@ -8,7 +9,7 @@ use eframe::egui::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub const GOLD: Color32 = Color32::from_rgb(0xff, 0xb8, 0x2e);
+pub const TEAL: Color32 = Color32::from_rgb(0x2d, 0xd4, 0xbf);
 pub const CYAN: Color32 = Color32::from_rgb(0x08, 0x6f, 0xa8);
 pub const CORAL: Color32 = Color32::from_rgb(0xff, 0x5a, 0x4e);
 pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0x8f, 0x3b);
@@ -26,7 +27,7 @@ pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
     pub faint: Color32,
-    /// Gold, tuned for contrast on this background.
+    /// Teal, tuned for contrast on this background.
     pub accent: Color32,
     pub on_accent: Color32,
     pub danger: Color32,
@@ -44,13 +45,13 @@ pub fn palette(dark: bool) -> Palette {
             rail: Color32::from_rgb(0x0b, 0x0f, 0x13),
             card: Color32::from_rgb(0x16, 0x1d, 0x23),
             hover: Color32::from_rgb(0x1c, 0x25, 0x2d),
-            selected: Color32::from_rgb(0x33, 0x2a, 0x16),
+            selected: Color32::from_rgb(0x12, 0x33, 0x33),
             border: Color32::from_rgb(0x26, 0x31, 0x3a),
             text: Color32::from_rgb(0xe8, 0xee, 0xf2),
             muted: Color32::from_rgb(0x9a, 0xa8, 0xb3),
             faint: Color32::from_rgb(0x64, 0x72, 0x7d),
-            accent: GOLD,
-            on_accent: Color32::from_rgb(0x24, 0x15, 0x00),
+            accent: TEAL,
+            on_accent: Color32::from_rgb(0x03, 0x1f, 0x1c),
             danger: CORAL,
             warn: AMBER,
             info: Color32::from_rgb(0x3f, 0xa9, 0xde),
@@ -63,12 +64,12 @@ pub fn palette(dark: bool) -> Palette {
             rail: Color32::from_rgb(0xff, 0xff, 0xff),
             card: Color32::from_rgb(0xff, 0xff, 0xff),
             hover: Color32::from_rgb(0xec, 0xf1, 0xf4),
-            selected: Color32::from_rgb(0xff, 0xee, 0xcf),
+            selected: Color32::from_rgb(0xd5, 0xf5, 0xef),
             border: Color32::from_rgb(0xd9, 0xe1, 0xe7),
             text: Color32::from_rgb(0x14, 0x1f, 0x29),
             muted: Color32::from_rgb(0x56, 0x65, 0x72),
             faint: Color32::from_rgb(0x8c, 0x99, 0xa4),
-            accent: Color32::from_rgb(0xb8, 0x5a, 0x00),
+            accent: Color32::from_rgb(0x0f, 0x76, 0x6e),
             on_accent: Color32::WHITE,
             danger: Color32::from_rgb(0xe0, 0x3d, 0x31),
             warn: Color32::from_rgb(0xb8, 0x73, 0x0a),
@@ -107,9 +108,9 @@ fn visuals(dark: bool) -> Visuals {
     v.override_text_color = Some(p.text);
     v.hyperlink_color = p.accent;
     v.selection.bg_fill = if dark {
-        Color32::from_rgb(0x6b, 0x4a, 0x10)
+        Color32::from_rgb(0x13, 0x5e, 0x57)
     } else {
-        Color32::from_rgb(0xff, 0xdc, 0x9c)
+        Color32::from_rgb(0xa7, 0xf0, 0xe2)
     };
     v.selection.stroke = Stroke::new(1.0_f32, p.accent);
     v.warn_fg_color = p.warn;
@@ -307,6 +308,49 @@ impl Icon {
     pub const SAVE: Icon = Icon("\u{E74E}");
     pub const PAGE: Icon = Icon("\u{E7C3}");
     pub const LIST: Icon = Icon("\u{EA37}");
+    pub const MAIL: Icon = Icon("\u{E715}");
+    pub const INBOX: Icon = Icon("\u{F2A3}");
+    pub const SEND: Icon = Icon("\u{E724}");
+    pub const REPLY: Icon = Icon("\u{E97A}");
+    pub const REPLY_ALL: Icon = Icon("\u{EE35}");
+    pub const FORWARD: Icon = Icon("\u{E72A}");
+    pub const ARCHIVE: Icon = Icon("\u{F03F}");
+    pub const DRAFT: Icon = Icon("\u{EC87}");
+    pub const JUNK: Icon = Icon("\u{E8F8}");
+    pub const TAG: Icon = Icon("\u{E8EC}");
+    pub const ATTACH: Icon = Icon("\u{E723}");
+    pub const CONTACT: Icon = Icon("\u{E77B}");
+    pub const PEOPLE: Icon = Icon("\u{E716}");
+    pub const CALENDAR: Icon = Icon("\u{E787}");
+    pub const LOCK: Icon = Icon("\u{E72E}");
+    pub const UNLOCK: Icon = Icon("\u{E785}");
+    pub const KEY: Icon = Icon("\u{E8D7}");
+    pub const EDIT: Icon = Icon("\u{E70F}");
+    pub const PRINT: Icon = Icon("\u{E749}");
+    pub const SNOOZE: Icon = Icon("\u{E916}");
+    pub const MARK_READ: Icon = Icon("\u{E8C3}");
+    pub const BLOCK: Icon = Icon("\u{F140}");
+    pub const SYNC: Icon = Icon("\u{E895}");
+    pub const OUTBOX: Icon = Icon("\u{E8ED}");
+    pub const BOLD: Icon = Icon("\u{E8DD}");
+    pub const ITALIC: Icon = Icon("\u{E8DB}");
+    pub const UNDERLINE: Icon = Icon("\u{E8DC}");
+    pub const BULLETS: Icon = Icon("\u{E8FD}");
+    pub const QUOTE: Icon = Icon("\u{E9B2}");
+    pub const RTL: Icon = Icon("\u{E8E2}");
+    pub const LTR: Icon = Icon("\u{E8E4}");
+    pub const IMAGE: Icon = Icon("\u{E8B9}");
+    pub const EXPAND: Icon = Icon("\u{E740}");
+    pub const COLLAPSE: Icon = Icon("\u{E73F}");
+    pub const NEWSLETTER: Icon = Icon("\u{E789}");
+    pub const SHIELD_OK: Icon = Icon("\u{E83D}");
+    pub const ZOOM: Icon = Icon("\u{E8A3}");
+    pub const FONT: Icon = Icon("\u{E8D2}");
+    pub const FLAG: Icon = Icon("\u{E7C1}");
+    pub const UNREAD: Icon = Icon("\u{E715}");
+    pub const SIGNATURE: Icon = Icon("\u{EE56}");
+    pub const TEMPLATE: Icon = Icon("\u{E8A5}");
+    pub const CLOCK_SEND: Icon = Icon("\u{E823}");
 
     /// The glyph, or an empty string when the icon font is unavailable.
     pub fn glyph(self) -> &'static str {

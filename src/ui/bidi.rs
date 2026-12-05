@@ -13,6 +13,7 @@
 //! every character ended up, which is what makes match highlighting and a
 //! working caret in text boxes possible. Everything else still goes through
 //! egui, so ordinary names cost one character scan.
+#![allow(dead_code)]
 
 use eframe::egui::{
     self, pos2, vec2, Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle,

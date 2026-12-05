@@ -1,4 +1,5 @@
 //! Small reusable pieces of UI.
+#![allow(dead_code)]
 
 use super::theme::{pal, regular, semibold, Icon};
 use eframe::egui::{
@@ -43,7 +44,7 @@ fn filled_button(ui: &mut Ui, text: &str, fill: Color32, fg: Color32, enabled: b
     r
 }
 
-/// The main action on a screen (gold).
+/// The main action on a screen (teal).
 pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let p = pal(ui);
     filled_button(ui, text, p.accent, p.on_accent, enabled)

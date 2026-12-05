@@ -29,7 +29,7 @@ use ::pgp::{
 };
 
 /// A summary of one OpenPGP key (public or secret), suitable for display.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeyInfo {
     /// Primary key fingerprint, upper-case hex without spaces.
     pub fingerprint: String,

@@ -117,6 +117,46 @@ pub fn move_to(store: &Store, ids: &[i64], dest: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Puts moved messages back where they were: (message id, original folder).
+/// A move the server has not seen yet is simply cancelled.
+pub fn undo_move(store: &Store, list: &[(i64, i64)]) -> Result<(), String> {
+    let mut back: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (id, from) in list {
+        let Some(s) = store.summary(*id) else { continue };
+        let hidden: bool = store.conn.query_row("SELECT hidden FROM messages WHERE id=?", [id], |r| r.get(0)).unwrap_or(false);
+        if s.folder_id == *from && hidden {
+            // Still queued: take it out of the pending operation.
+            for (op_id, kind, data, _) in store.ops(s.account_id) {
+                if kind != "move" && kind != "expunge" {
+                    continue;
+                }
+                let ids: Vec<i64> = data["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+                if !ids.contains(id) {
+                    continue;
+                }
+                let keep_ids: Vec<i64> = ids.iter().copied().filter(|x| x != id).collect();
+                let uids: Vec<i64> = data["uids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+                let keep_uids: Vec<i64> = uids.into_iter().filter(|u| *u != s.uid).collect();
+                if keep_ids.is_empty() {
+                    store.op_done(op_id);
+                } else {
+                    let mut d = data.clone();
+                    d["ids"] = json!(keep_ids);
+                    d["uids"] = json!(keep_uids);
+                    let _ = store.conn.execute("UPDATE ops SET data=?1 WHERE id=?2", rusqlite::params![d.to_string(), op_id]);
+                }
+            }
+            store.set_hidden(*id, false)?;
+        } else if s.folder_id != *from {
+            back.entry(*from).or_default().push(*id);
+        }
+    }
+    for (folder, ids) in back {
+        move_to(store, &ids, folder)?;
+    }
+    Ok(())
+}
+
 /// Deletes for good (no Trash).
 pub fn expunge(store: &Store, ids: &[i64]) -> Result<(), String> {
     for ((account, folder), rows) in grouped(store, ids) {
@@ -359,6 +399,26 @@ mod tests {
         delete(&s, &[id]).unwrap();
         assert!(s.summary(id).is_none(), "deleting in Trash removes it");
         assert_eq!(s.pending_ops(), 0, "local accounts queue nothing");
+    }
+
+    #[test]
+    fn undo_cancels_a_queued_move() {
+        let s = Store::open_temp("undo").unwrap();
+        let mut a = crate::account::Account { name: "I".into(), identities: vec![Identity { email: "me@example.test".into(), ..Default::default() }], ..Default::default() };
+        s.save_account(&mut a).unwrap();
+        let inbox = s.upsert_folder(a.id, "INBOX", "/", Role::Inbox, false).unwrap();
+        let arch = s.upsert_folder(a.id, "Archive", "/", Role::Archive, false).unwrap();
+        let raw = b"Subject: x
+
+y
+";
+        let (id, _) = s.insert_message(&store::NewMessage { account_id: a.id, folder_id: inbox, uid: 7, flags: 0, keywords: &[], size: 0, internal_date: 0, modseq: 0, raw, full: true }).unwrap();
+        archive(&s, &[id]).unwrap();
+        assert_eq!(s.pending_ops(), 1);
+        undo_move(&s, &[(id, inbox)]).unwrap();
+        assert_eq!(s.pending_ops(), 0);
+        assert_eq!(s.list(&store::View::Folder(inbox), Default::default(), false, 10).len(), 1);
+        let _ = arch;
     }
 
     #[test]

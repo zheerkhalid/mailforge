@@ -45,7 +45,7 @@ pub enum AuthStyle {
     OAuth2,
 }
 
-/// The OAuth2 providers LetterForge knows how to sign in with.
+/// The OAuth2 providers MailForge knows how to sign in with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OAuthProvider {
     Google,
@@ -69,7 +69,7 @@ pub struct Server {
 /// Where a set of settings came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// LetterForge's own table of big providers.
+    /// MailForge's own table of big providers.
     Builtin,
     /// The provider's `autoconfig.<domain>` file.
     Provider,

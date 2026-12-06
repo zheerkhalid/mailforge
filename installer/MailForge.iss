@@ -1,7 +1,7 @@
 ; MailForge installer (Inno Setup 6).
 
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
 #endif
 ; package.ps1 passes these, so a build outside .\target (CARGO_TARGET_DIR) works too.
 #ifndef AppExe

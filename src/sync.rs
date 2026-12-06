@@ -32,6 +32,12 @@ pub enum Event {
     BodyFailed { id: i64, message: String },
     Sent { outbox: i64, subject: String },
     SendFailed { outbox: i64, subject: String, message: String },
+    /// A message may or may not have been sent (the connection broke at the
+    /// end, or MailForge stopped while sending it) and was not found in Sent:
+    /// the user must decide whether to send it again.
+    SendUnsure { outbox: i64, subject: String },
+    /// A folder was deleted on the server; its downloaded mail was kept locally.
+    FolderRemoved { account: i64, folder: String, kept: usize, to: String },
     /// Something changed locally (a draft was uploaded…).
     Changed,
 }
@@ -165,8 +171,78 @@ pub fn raw_name(store: &Store, folder: &Folder) -> String {
     store.get_meta(&format!("rawname:{}", folder.id)).unwrap_or_else(|| imap::utf7_encode(&folder.path))
 }
 
-/// Refreshes the folder list. Folders gone from the server are forgotten.
-pub fn sync_folder_list(store: &Store, client: &mut Client, account: &Account) -> Result<(), SyncError> {
+/// Where the mail of folders deleted on the server is kept (in "Local folders").
+pub const REMOVED_FOLDER: &str = "Removed from server";
+
+/// A folder that disappeared from the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedFolder {
+    pub name: String,
+    /// Downloaded messages kept under [`REMOVED_FOLDER`].
+    pub kept: usize,
+    /// Where they are (the local folder's path).
+    pub to: String,
+}
+
+/// Keeps the downloaded mail of a folder that was deleted on the server (by
+/// another program, or on the web) in a local folder, instead of deleting
+/// the only copy left. Messages whose body was never downloaded are only
+/// headers and are dropped.
+pub fn keep_removed_folder(store: &Store, account: &Account, folder: &Folder) -> Result<RemovedFolder, String> {
+    let ids = store.ids_with_body(folder.id);
+    let mut kept = 0;
+    let mut to = String::new();
+    if !ids.is_empty() {
+        let local = crate::local::account(store)?;
+        let clean = |s: &str| crate::util::squash_ws(s).replace('/', "-");
+        let leaf = format!("{} - {}", clean(&account.name), clean(&folder.path.replace(folder.delim.as_str(), " > ")));
+        store.upsert_folder(local.id, REMOVED_FOLDER, "/", Role::Other, false)?;
+        to = format!("{REMOVED_FOLDER}/{leaf}");
+        let dest = store.upsert_folder(local.id, &to, "/", Role::Other, false)?;
+        let _ = store.update_folder_state(dest, 1, 1, 0);
+        for f in [store.folder_by_path(local.id, REMOVED_FOLDER).map(|f| f.id)].into_iter().flatten() {
+            let _ = store.update_folder_state(f, 1, 1, 0);
+        }
+        let mut uid = store.max_uid(dest) + 1;
+        store.conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        for id in &ids {
+            let r = store.conn.execute(
+                "UPDATE messages SET account_id=?1, folder_id=?2, uid=?3, hidden=0, modseq=0 WHERE id=?4",
+                rusqlite::params![local.id, dest, uid, id],
+            );
+            let r = r.and_then(|_| store.conn.execute("UPDATE msg_refs SET account_id=?1 WHERE message_id=?2", rusqlite::params![local.id, id]));
+            if let Err(e) = r {
+                let _ = store.conn.execute_batch("ROLLBACK");
+                return Err(e.to_string());
+            }
+            uid += 1;
+        }
+        store.conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+        kept = ids.len();
+    }
+    // Only headers (and the folder itself) are left.
+    store.delete_folder(folder.id)?;
+    Ok(RemovedFolder { name: folder.path.clone(), kept, to })
+}
+
+/// Whether queued operations still refer to this folder (created or renamed
+/// here, not yet on the server).
+fn has_pending_ops(store: &Store, account_id: i64, folder: &Folder) -> bool {
+    let path = serde_json::to_string(&folder.path).unwrap_or_default();
+    store
+        .conn
+        .query_row(
+            "SELECT count(*) FROM ops WHERE account_id=?1 AND (instr(data, ?2) > 0 OR instr(data, ?3) > 0)",
+            rusqlite::params![account_id, path, format!("\"folder\":{}", folder.id)],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0
+}
+
+/// Refreshes the folder list. The mail of folders gone from the server is
+/// kept under "Local folders > Removed from server".
+pub fn sync_folder_list(store: &Store, client: &mut Client, account: &Account) -> Result<Vec<RemovedFolder>, SyncError> {
     let boxes = client.list()?;
     let mut seen = Vec::new();
     for b in &boxes {
@@ -187,14 +263,15 @@ pub fn sync_folder_list(store: &Store, client: &mut Client, account: &Account) -
         }
         seen.push(id);
     }
+    let mut removed = Vec::new();
     if !boxes.is_empty() {
         for f in store.folders(account.id) {
-            if !seen.contains(&f.id) {
-                store.delete_folder(f.id)?;
+            if !seen.contains(&f.id) && !has_pending_ops(store, account.id, &f) {
+                removed.push(keep_removed_folder(store, account, &f)?);
             }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -230,6 +307,9 @@ fn size_limit(account: &Account) -> Option<i64> {
 }
 
 /// Synchronises one folder. `report` receives progress.
+/// UIDs per FETCH when resynchronising or listing new mail.
+const CHUNK: i64 = 2000;
+
 pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder: &Folder, report: &dyn Fn(Event)) -> Result<FolderResult, SyncError> {
     let mut result = FolderResult::default();
     if folder.noselect {
@@ -282,8 +362,14 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
                     } else {
                         "(UID FLAGS)".to_string()
                     };
-                    for f in client.uid_fetch(&format!("1:{local_max}"), &items)? {
-                        result.changed |= apply_flags(store, folder.id, &by_uid, &f);
+                    // In slices: one answer for 100 000 messages held tens of MB.
+                    let mut lo = 1;
+                    while lo <= local_max {
+                        let hi = (lo + CHUNK - 1).min(local_max);
+                        for f in client.uid_fetch(&format!("{lo}:{hi}"), &items)? {
+                            result.changed |= apply_flags(store, folder.id, &by_uid, &f);
+                        }
+                        lo = hi + 1;
                     }
                 }
             }
@@ -293,66 +379,73 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
     // 2. New messages.
     let max = store.max_uid(folder.id);
     if sel.exists > 0 && (sel.uidnext == 0 || sel.uidnext as i64 > max + 1) {
-        let mut fresh: Vec<Fetch> = client
-            .uid_fetch(&format!("{}:*", max + 1), "(UID FLAGS RFC822.SIZE INTERNALDATE)")?
-            .into_iter()
-            .filter(|f| f.uid.is_some_and(|u| u as i64 > max))
-            .collect();
-        if account.sync.days > 0 {
-            let cutoff = crate::util::now() - account.sync.days as i64 * 86400;
-            fresh.retain(|f| f.internal_date.unwrap_or(i64::MAX) >= cutoff);
-        }
-        fresh.sort_by(|a, b| b.uid.cmp(&a.uid));
-        let limit = size_limit(account);
-        let total = fresh.len();
+        // The new UIDs first (4 bytes each), then their details slice by
+        // slice, newest first, so a huge folder never sits in memory at once.
+        let mut uids: Vec<u32> = client.uid_search(&format!("UID {}:*", max + 1))?.into_iter().filter(|u| *u as i64 > max).collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.dedup();
+        let total = uids.len();
         let mut done = 0;
+        let limit = size_limit(account);
         let whole = |f: &Fetch| match limit {
             None => true,
             Some(l) => l >= 0 && f.size.unwrap_or(0) as i64 <= l,
         };
-        // Newest first, in batches, so the newest mail shows quickly.
-        let mut i = 0;
-        while i < fresh.len() {
-            let full_batch = whole(&fresh[i]);
-            let batch_max = if full_batch { 40 } else { 200 };
-            let mut batch = Vec::new();
-            while i < fresh.len() && batch.len() < batch_max && whole(&fresh[i]) == full_batch {
-                batch.push(fresh[i].clone());
-                i += 1;
+        let cutoff = (account.sync.days > 0).then(|| crate::util::now() - account.sync.days as i64 * 86400);
+        for slice in uids.chunks(CHUNK as usize) {
+            let mut fresh: Vec<Fetch> = client
+                .uid_fetch(&imap::make_set(slice), "(UID FLAGS RFC822.SIZE INTERNALDATE)")?
+                .into_iter()
+                .filter(|f| f.uid.is_some_and(|u| u as i64 > max))
+                .collect();
+            if let Some(cutoff) = cutoff {
+                fresh.retain(|f| f.internal_date.unwrap_or(i64::MAX) >= cutoff);
             }
-            let uids: Vec<u32> = batch.iter().filter_map(|f| f.uid).collect();
-            let meta: HashMap<u32, &Fetch> = batch.iter().filter_map(|f| f.uid.map(|u| (u, f))).collect();
-            let items = if full_batch { "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[])" } else { "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])" };
-            for f in client.uid_fetch(&imap::make_set(&uids), items)? {
-                let Some(uid) = f.uid else { continue };
-                let m = meta.get(&uid);
-                let flags = f.flags.clone().or_else(|| m.and_then(|m| m.flags.clone())).unwrap_or_default();
-                let (bits, kws) = store::flags_from_imap(&flags);
-                let (data, full) = match (&f.body, &f.header) {
-                    (Some(b), _) => (b.clone(), true),
-                    (None, Some(h)) => (h.clone(), false),
-                    _ => continue,
-                };
-                let (id, inserted) = store.insert_message(&NewMessage {
-                    account_id: account.id,
-                    folder_id: folder.id,
-                    uid: uid as i64,
-                    flags: bits,
-                    keywords: &kws,
-                    size: f.size.or_else(|| m.and_then(|m| m.size)).unwrap_or(0) as i64,
-                    internal_date: f.internal_date.or_else(|| m.and_then(|m| m.internal_date)).unwrap_or(0),
-                    modseq: f.modseq.unwrap_or(0) as i64,
-                    raw: &data,
-                    full,
-                })?;
-                if inserted {
-                    result.new_ids.push(id);
-                    result.changed = true;
+            fresh.sort_by(|a, b| b.uid.cmp(&a.uid));
+            // Newest first, in batches, so the newest mail shows quickly.
+            let mut i = 0;
+            while i < fresh.len() {
+                let full_batch = whole(&fresh[i]);
+                let batch_max = if full_batch { 40 } else { 200 };
+                let mut batch = Vec::new();
+                while i < fresh.len() && batch.len() < batch_max && whole(&fresh[i]) == full_batch {
+                    batch.push(fresh[i].clone());
+                    i += 1;
                 }
-                done += 1;
-            }
-            if total > 40 {
-                report(Event::Progress { account: account.id, folder: folder.name(), done, total });
+                let uids: Vec<u32> = batch.iter().filter_map(|f| f.uid).collect();
+                let meta: HashMap<u32, &Fetch> = batch.iter().filter_map(|f| f.uid.map(|u| (u, f))).collect();
+                let items = if full_batch { "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[])" } else { "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])" };
+                for f in client.uid_fetch(&imap::make_set(&uids), items)? {
+                    let Some(uid) = f.uid else { continue };
+                    let m = meta.get(&uid);
+                    let flags = f.flags.clone().or_else(|| m.and_then(|m| m.flags.clone())).unwrap_or_default();
+                    let (bits, kws) = store::flags_from_imap(&flags);
+                    let (data, full) = match (&f.body, &f.header) {
+                        (Some(b), _) => (b.clone(), true),
+                        (None, Some(h)) => (h.clone(), false),
+                        _ => continue,
+                    };
+                    let (id, inserted) = store.insert_message(&NewMessage {
+                        account_id: account.id,
+                        folder_id: folder.id,
+                        uid: uid as i64,
+                        flags: bits,
+                        keywords: &kws,
+                        size: f.size.or_else(|| m.and_then(|m| m.size)).unwrap_or(0) as i64,
+                        internal_date: f.internal_date.or_else(|| m.and_then(|m| m.internal_date)).unwrap_or(0),
+                        modseq: f.modseq.unwrap_or(0) as i64,
+                        raw: &data,
+                        full,
+                    })?;
+                    if inserted {
+                        result.new_ids.push(id);
+                        result.changed = true;
+                    }
+                    done += 1;
+                }
+                if total > 40 {
+                    report(Event::Progress { account: account.id, folder: folder.name(), done, total });
+                }
             }
         }
     }
@@ -673,6 +766,19 @@ pub fn queue_draft_uploads(store: &Store, account: &Account) -> Result<usize, St
 }
 
 // ---------------------------------------------------------------------- outbox
+//
+// States of an outbox row:
+//   queued   waiting (send later, undo send, retry)
+//   sending  picked up; the end of the message has not been sent yet, so it
+//            cannot have been delivered: after a crash it is queued again
+//   data     the end of the message is being sent: from here on the server
+//            may have taken it
+//   sent     the server took it
+//   failed   refused, or too many attempts
+//   unsure   it may have been sent ("data" after a crash, or the connection
+//            broke at the end): the account's Sent folder is searched for
+//            its Message-ID
+//   ask      not found in Sent: the user decides (send again, or not)
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutboxItem {
@@ -706,10 +812,10 @@ pub fn queue_send(store: &Store, account_id: i64, built: &crate::compose::Built,
 /// Takes a message back out of the outbox (undo send, cancel send-later).
 /// Returns its draft id, so the composer can reopen it.
 pub fn cancel_send(store: &Store, outbox_id: i64) -> Option<i64> {
-    let draft: i64 = store.conn.query_row("SELECT draft_id FROM outbox WHERE id=? AND status IN ('queued','failed')", [outbox_id], |r| r.get(0)).ok()?;
+    let draft: i64 = store.conn.query_row("SELECT draft_id FROM outbox WHERE id=? AND status IN ('queued','failed','ask')", [outbox_id], |r| r.get(0)).ok()?;
     // The sender thread may have picked the message up in the meantime: only
     // report success when this call really took it out of the queue.
-    let removed = store.conn.execute("DELETE FROM outbox WHERE id=? AND status IN ('queued','failed')", [outbox_id]).ok()?;
+    let removed = store.conn.execute("DELETE FROM outbox WHERE id=? AND status IN ('queued','failed','ask')", [outbox_id]).ok()?;
     if removed == 0 {
         return None;
     }
@@ -719,8 +825,98 @@ pub fn cancel_send(store: &Store, outbox_id: i64) -> Option<i64> {
     Some(draft)
 }
 
+/// Sends a failed message again, or one the user chose to send again
+/// although it may already have gone out.
 pub fn retry_send(store: &Store, outbox_id: i64) {
-    let _ = store.conn.execute("UPDATE outbox SET status='queued', send_at=?1, attempts=0, error='' WHERE id=?2", rusqlite::params![crate::util::now(), outbox_id]);
+    let _ = store.conn.execute(
+        "UPDATE outbox SET status='queued', send_at=?1, attempts=0, error='' WHERE id=?2 AND status IN ('failed','ask')",
+        rusqlite::params![crate::util::now(), outbox_id],
+    );
+}
+
+/// The user says a message that may have been sent did go out: it is not
+/// sent again, and is handled as sent (a copy in Sent, the draft removed).
+pub fn confirm_sent(store: &Store, outbox_id: i64) -> bool {
+    let row: Option<(i64, Vec<u8>, String, i64, i64, String)> = store
+        .conn
+        .query_row("SELECT account_id, raw, recipients, draft_id, reply_to_msg, reply_kind FROM outbox WHERE id=? AND status='ask'", [outbox_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .ok();
+    let Some((account_id, raw, recipients, draft_id, reply_to, reply_kind)) = row else { return false };
+    if store.conn.execute("UPDATE outbox SET status='sent', raw=x'' WHERE id=? AND status='ask'", [outbox_id]).unwrap_or(0) == 0 {
+        return false;
+    }
+    if let Some(account) = store.account(account_id) {
+        let to: Vec<String> = recipients.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        after_sent(store, &account, &raw, draft_id, reply_to, &reply_kind, &to, true);
+    }
+    true
+}
+
+/// After a crash: a message that never reached the end of its data is
+/// queued again; one that may have been delivered is checked first.
+pub fn recover_outbox(store: &Store) {
+    let _ = store.conn.execute("UPDATE outbox SET status='queued' WHERE status='sending'", []);
+    let _ = store.conn.execute(
+        "UPDATE outbox SET status='unsure', error='MailForge stopped while this message was being sent.' WHERE status='data'",
+        [],
+    );
+}
+
+/// Messages that may have been sent from accounts without IMAP (no Sent
+/// folder on the server to look in): the user is asked straight away.
+pub fn ask_unsure_without_imap(store: &Store) -> Vec<Event> {
+    let rows: Vec<(i64, i64, String)> = match store.conn.prepare("SELECT id, account_id, subject FROM outbox WHERE status='unsure'") {
+        Ok(mut st) => st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|r| r.flatten().collect()).unwrap_or_default(),
+        Err(_) => return Vec::new(),
+    };
+    let mut events = Vec::new();
+    for (id, account_id, subject) in rows {
+        if store.account(account_id).is_some_and(|a| a.kind == Kind::Imap && a.enabled) {
+            continue;
+        }
+        if store.conn.execute("UPDATE outbox SET status='ask' WHERE id=? AND status='unsure'", [id]).unwrap_or(0) == 1 {
+            events.push(Event::SendUnsure { outbox: id, subject });
+        }
+    }
+    events
+}
+
+/// Looks for messages that may have been sent in the account's Sent folder
+/// (by Message-ID). Found: handled as sent. Not found: the user is asked.
+pub fn check_unsure_sends(store: &Store, client: &mut Client, account: &Account) -> Result<Vec<Event>, SyncError> {
+    let rows: Vec<(i64, Vec<u8>, String, String, i64, i64, String)> = {
+        let Ok(mut st) = store.conn.prepare("SELECT id, raw, subject, recipients, draft_id, reply_to_msg, reply_kind FROM outbox WHERE account_id=? AND status='unsure'") else {
+            return Ok(Vec::new());
+        };
+        st.query_map([account.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+    };
+    let mut events = Vec::new();
+    for (id, raw, subject, recipients, draft_id, reply_to, reply_kind) in rows {
+        let msgid = crate::mime::parse(&raw).map(|p| p.message_id).unwrap_or_default();
+        let sent = store.folder_by_role(account.id, Role::Sent);
+        let found = match (&sent, msgid.is_empty()) {
+            (Some(folder), false) => {
+                client.select(&raw_name(store, folder), None, true)?;
+                !client.uid_search(&format!("HEADER Message-ID {}", imap::quote(&format!("<{msgid}>"))))?.is_empty()
+            }
+            _ => false,
+        };
+        if found {
+            if store.conn.execute("UPDATE outbox SET status='sent', raw=x'' WHERE id=? AND status='unsure'", [id]).unwrap_or(0) == 1 {
+                let to: Vec<String> = recipients.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+                // The copy is in Sent already.
+                after_sent(store, account, &raw, draft_id, reply_to, &reply_kind, &to, false);
+                events.push(Event::Sent { outbox: id, subject });
+            }
+        } else if store.conn.execute("UPDATE outbox SET status='ask' WHERE id=? AND status='unsure'", [id]).unwrap_or(0) == 1 {
+            events.push(Event::SendUnsure { outbox: id, subject });
+        }
+    }
+    Ok(events)
 }
 
 pub fn outbox(store: &Store) -> Vec<OutboxItem> {
@@ -772,14 +968,27 @@ pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
         }
         let to: Vec<String> = recipients.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
         let from = crate::mime::parse(&raw).and_then(|p| p.from.map(|f| f.email)).unwrap_or_else(|| account.email());
+        // Recorded before the end of the message goes out: if MailForge stops
+        // after this, the message may have been delivered and is not sent
+        // again by itself.
+        let mut commit = || store.conn.execute("UPDATE outbox SET status='data' WHERE id=? AND status='sending'", [id]).unwrap_or(0) == 1;
         let result = smtp_credentials(store, &account)
             .map_err(|e| crate::smtp::SendError { kind: if e.auth { crate::smtp::SendErrorKind::Auth } else { crate::smtp::SendErrorKind::Temporary }, message: e.message })
-            .and_then(|creds| crate::smtp::send(&account.outgoing, &creds, &from, &to, &raw));
+            .and_then(|creds| crate::smtp::send_tracked(&account.outgoing, &creds, &from, &to, &raw, &mut commit));
         match result {
             Ok(()) => {
                 let _ = store.conn.execute("UPDATE outbox SET status='sent', raw=x'' WHERE id=?", [id]);
-                after_sent(store, &account, &raw, draft_id, reply_to, &reply_kind, &to);
+                after_sent(store, &account, &raw, draft_id, reply_to, &reply_kind, &to, true);
                 events.push(Event::Sent { outbox: id, subject });
+            }
+            Err(e) if e.kind == crate::smtp::SendErrorKind::Unknown => {
+                // Checked against the Sent folder by the account's worker
+                // (or the user is asked) instead of being sent twice.
+                let status = if account.kind == Kind::Imap { "unsure" } else { "ask" };
+                let _ = store.conn.execute("UPDATE outbox SET status=?1, error=?2 WHERE id=?3", rusqlite::params![status, e.message, id]);
+                if status == "ask" {
+                    events.push(Event::SendUnsure { outbox: id, subject });
+                }
             }
             Err(e) => {
                 let retry = e.kind == crate::smtp::SendErrorKind::Temporary && attempts < 5;
@@ -801,15 +1010,16 @@ pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
     events
 }
 
-fn after_sent(store: &Store, account: &Account, raw: &[u8], draft_id: i64, reply_to: i64, reply_kind: &str, to: &[String]) {
+#[allow(clippy::too_many_arguments)]
+fn after_sent(store: &Store, account: &Account, raw: &[u8], draft_id: i64, reply_to: i64, reply_kind: &str, to: &[String], copy_to_sent: bool) {
     // A copy in Sent (servers like Gmail keep one themselves).
-    if !account.server_saves_sent && account.kind == Kind::Imap {
+    if copy_to_sent && !account.server_saves_sent && account.kind == Kind::Imap {
         if let Some(sent) = store.folder_by_role(account.id, Role::Sent) {
             if let Ok(file) = save_pending(store, raw) {
                 let _ = store.push_op(account.id, "append", &json!({"folder": sent.id, "file": file, "flags": ["\\Seen"]}));
             }
         }
-    } else if account.kind != Kind::Imap {
+    } else if copy_to_sent && account.kind != Kind::Imap {
         if let Some(sent) = crate::actions::local_folder(store, account.id, Role::Sent) {
             let uid = store.max_uid(sent) + 1;
             let _ = store.insert_message(&NewMessage { account_id: account.id, folder_id: sent, uid, flags: store::SEEN, keywords: &[], size: raw.len() as i64, internal_date: crate::util::now(), modseq: 0, raw, full: true });
@@ -978,9 +1188,14 @@ impl Drop for Engine {
 
 fn outbox_loop(dir: &Path, n: Notifier, stop: Arc<AtomicBool>, poke: Arc<AtomicBool>, paused: Arc<AtomicBool>) {
     let Ok(store) = Store::open(dir) else { return };
-    // Messages left "sending" by a crash are sent again.
-    let _ = store.conn.execute("UPDATE outbox SET status='queued' WHERE status='sending'", []);
+    // Messages left "sending" by a crash are sent again; those that may
+    // already have gone out are checked first.
+    recover_outbox(&store);
     while !stop.load(Ordering::Relaxed) {
+        // Accounts without IMAP have no Sent folder on the server to check.
+        for e in ask_unsure_without_imap(&store) {
+            n.send(e);
+        }
         if !paused.load(Ordering::Relaxed) {
             for e in send_due(&store, crate::util::now()) {
                 n.send(e);
@@ -1004,8 +1219,13 @@ pub fn sync_account(store: &Store, client: &mut Client, account: &Account, only:
     }
     queue_draft_uploads(store, &account)?;
     replay_ops(store, client, &account)?;
+    for e in check_unsure_sends(store, client, &account)? {
+        n(e);
+    }
     if only.is_none() || store.folders(account.id).is_empty() {
-        sync_folder_list(store, client, &account)?;
+        for r in sync_folder_list(store, client, &account)? {
+            n(Event::FolderRemoved { account: account.id, folder: r.name, kept: r.kept, to: r.to });
+        }
     }
     let mut folders: Vec<Folder> = store.folders(account.id).into_iter().filter(|f| f.sync && !f.noselect).collect();
     if let Some(id) = only {
@@ -1516,5 +1736,197 @@ mod tests {
         assert_eq!(store.pending_ops(), 0);
         assert!(srv.messages(ALICE, "INBOX").iter().any(|m| m.flags.iter().any(|f| f == "\\Flagged")));
         engine.shutdown();
+    }
+
+    fn status(store: &Store, id: i64) -> String {
+        store.conn.query_row("SELECT status FROM outbox WHERE id=?", [id], |r| r.get(0)).unwrap_or_default()
+    }
+
+    fn sent_with(srv: &FakeServer, subject: &str) -> usize {
+        srv.messages(ALICE, "Sent").iter().filter(|m| String::from_utf8_lossy(&m.raw).contains(subject)).count()
+    }
+
+    #[test]
+    fn a_message_that_may_have_been_sent_is_not_sent_twice() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        srv.add_user("bob@example.test", "pw");
+        round(&store, &a);
+        let mut d = crate::compose::new_draft(&a, 0);
+        d.to = "bob@example.test".into();
+        let mut queue = |subject: &str| {
+            d.subject = subject.into();
+            let built = crate::compose::build(&d, &a, crate::util::now(), None).unwrap();
+            (queue_send(&store, a.id, &built, subject, crate::util::now(), 0, 0, "").unwrap(), built.raw)
+        };
+        let now = crate::util::now;
+
+        // 1. MailForge stopped before the end of the message went out: it
+        //    cannot have been delivered, so it is sent again.
+        let (ob1, _) = queue("Before the end");
+        store.conn.execute("UPDATE outbox SET status='sending' WHERE id=?", [ob1]).unwrap();
+        recover_outbox(&store);
+        assert_eq!(status(&store, ob1), "queued");
+        assert_eq!(send_due(&store, now()), vec![Event::Sent { outbox: ob1, subject: "Before the end".into() }]);
+        assert_eq!(srv.sent().len(), 1);
+
+        // 2. Stopped while the end went out, and the server keeps a copy in
+        //    Sent: found by Message-ID, handled as sent, not sent again.
+        let (ob2, raw2) = queue("In Sent already");
+        store.conn.execute("UPDATE outbox SET status='data' WHERE id=?", [ob2]).unwrap();
+        srv.deliver(ALICE, "Sent", &raw2, &["\\Seen"]);
+        recover_outbox(&store);
+        assert_eq!(status(&store, ob2), "unsure");
+        assert!(send_due(&store, now()).is_empty(), "not sent again by itself");
+        let mut c = connect(&store, &a).unwrap();
+        assert_eq!(check_unsure_sends(&store, &mut c, &a).unwrap(), vec![Event::Sent { outbox: ob2, subject: "In Sent already".into() }]);
+        c.logout();
+        assert_eq!(status(&store, ob2), "sent");
+        round(&store, &a);
+        assert_eq!(sent_with(&srv, "In Sent already"), 1, "no second copy in Sent");
+
+        // 3. Not in Sent: the user is asked, and nothing is sent meanwhile.
+        let (ob3, _) = queue("Not in Sent");
+        store.conn.execute("UPDATE outbox SET status='data' WHERE id=?", [ob3]).unwrap();
+        recover_outbox(&store);
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut c = connect(&store, &a).unwrap();
+        sync_account(&store, &mut c, &a, None, &|e| if matches!(e, Event::SendUnsure { .. }) { events.borrow_mut().push(e) }).unwrap();
+        c.logout();
+        assert_eq!(events.into_inner(), vec![Event::SendUnsure { outbox: ob3, subject: "Not in Sent".into() }]);
+        assert_eq!(status(&store, ob3), "ask");
+        assert!(send_due(&store, now()).is_empty());
+        assert_eq!(srv.sent().len(), 1);
+        // "Send again".
+        retry_send(&store, ob3);
+        assert_eq!(send_due(&store, now()), vec![Event::Sent { outbox: ob3, subject: "Not in Sent".into() }]);
+        assert_eq!(srv.sent().len(), 2);
+
+        // 4. "It was sent": not sent, but a copy goes to Sent.
+        let (ob4, _) = queue("User says sent");
+        store.conn.execute("UPDATE outbox SET status='ask' WHERE id=?", [ob4]).unwrap();
+        assert!(confirm_sent(&store, ob4));
+        assert!(!confirm_sent(&store, ob4), "only once");
+        assert!(send_due(&store, now()).is_empty());
+        round(&store, &a);
+        assert_eq!(srv.sent().len(), 2);
+        assert_eq!(sent_with(&srv, "User says sent"), 1);
+    }
+
+    /// A server that takes the whole message and then drops the connection
+    /// without answering: the client cannot know whether it was delivered.
+    fn silent_smtp(conns: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                conns.fetch_add(1, Ordering::SeqCst);
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let _ = w.write_all(b"220 test ESMTP\r\n");
+                let mut line = String::new();
+                let mut in_data = false;
+                while r.read_line(&mut line).unwrap_or(0) > 0 {
+                    let up = line.to_ascii_uppercase();
+                    if in_data {
+                        if line == ".\r\n" {
+                            // Took it, and vanish.
+                            let _ = w.shutdown(std::net::Shutdown::Both);
+                            break;
+                        }
+                    } else if up.starts_with("EHLO") {
+                        let _ = w.write_all(b"250-test\r\n250 8BITMIME\r\n");
+                    } else if up.starts_with("DATA") {
+                        in_data = true;
+                        let _ = w.write_all(b"354 go ahead\r\n");
+                    } else if up.starts_with("QUIT") {
+                        let _ = w.write_all(b"221 bye\r\n");
+                        break;
+                    } else {
+                        let _ = w.write_all(b"250 OK\r\n");
+                    }
+                    line.clear();
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_connection_lost_at_the_end_of_the_message_is_not_retried_by_itself() {
+        let store = Store::open_temp("unknown").unwrap();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = silent_smtp(conns.clone());
+        let local = |port| Server { host: "127.0.0.1".into(), port, security: Security::Plain, ..Default::default() };
+        let mut a = Account { name: "T".into(), incoming: local(1), outgoing: local(port), identities: vec![Identity { email: ALICE.into(), ..Default::default() }], ..Default::default() };
+        store.save_account(&mut a).unwrap();
+        let mut d = crate::compose::new_draft(&a, 0);
+        d.to = "bob@example.test".into();
+        d.subject = "Lost answer".into();
+        let built = crate::compose::build(&d, &a, crate::util::now(), None).unwrap();
+        let ob = queue_send(&store, a.id, &built, "Lost answer", crate::util::now(), 0, 0, "").unwrap();
+        assert!(send_due(&store, crate::util::now()).is_empty());
+        assert_eq!(status(&store, ob), "unsure");
+        for _ in 0..3 {
+            assert!(send_due(&store, crate::util::now() + 3600).is_empty());
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 1, "sent once, never again by itself");
+        // A POP3 account has no Sent folder to look in: asked at once.
+        let mut pop = a.clone();
+        pop.kind = Kind::Pop3;
+        store.save_account(&mut pop).unwrap();
+        assert_eq!(ask_unsure_without_imap(&store), vec![Event::SendUnsure { outbox: ob, subject: "Lost answer".into() }]);
+        assert_eq!(status(&store, ob), "ask");
+        let _ = std::fs::remove_dir_all(&store.dir);
+    }
+
+    #[test]
+    fn a_folder_deleted_on_the_server_is_kept_locally() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        srv.add_folder(ALICE, "Receipts", None);
+        for i in 0..3 {
+            srv.deliver(ALICE, "Receipts", mail(i, &format!("Receipt {i}")).as_slice(), &["\\Seen"]);
+        }
+        round(&store, &a);
+        let f = store.folder_by_path(a.id, "Receipts").unwrap();
+        assert_eq!(f.total, 3);
+        let ids = store.folder_message_ids(f.id);
+        // Another program deletes the folder.
+        srv.remove_folder(ALICE, "Receipts");
+        let removed = std::cell::RefCell::new(Vec::new());
+        let mut c = connect(&store, &a).unwrap();
+        sync_account(&store, &mut c, &a, None, &|e| if let Event::FolderRemoved { folder, kept, .. } = e { removed.borrow_mut().push((folder, kept)) }).unwrap();
+        c.logout();
+        assert_eq!(removed.into_inner(), vec![("Receipts".to_string(), 3)]);
+        assert!(store.folder_by_path(a.id, "Receipts").is_none(), "gone from the account");
+        let local = crate::local::account(&store).unwrap();
+        let kept = store.folder_by_path(local.id, &format!("{REMOVED_FOLDER}/Test - Receipts")).expect("kept locally");
+        assert_eq!(kept.total, 3);
+        for id in &ids {
+            assert!(store.raw(*id).is_some_and(|r| String::from_utf8_lossy(&r).contains("Receipt")), "the message is still readable");
+        }
+        // Another round leaves them alone.
+        round(&store, &a);
+        assert_eq!(store.folder_by_path(local.id, &format!("{REMOVED_FOLDER}/Test - Receipts")).unwrap().total, 3);
+        // The user empties the archive by deleting it.
+        let top = store.folder_by_path(local.id, REMOVED_FOLDER).unwrap();
+        crate::actions::delete_folder(&store, top.id).unwrap();
+        assert!(store.folder_by_path(local.id, &format!("{REMOVED_FOLDER}/Test - Receipts")).is_none());
+        assert!(ids.iter().all(|id| store.summary(*id).is_none()));
+    }
+
+    #[test]
+    fn a_folder_created_here_but_not_yet_on_the_server_is_not_archived() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        round(&store, &a);
+        let id = store.upsert_folder(a.id, "Later", "/", Role::Other, false).unwrap();
+        store.push_op(a.id, "create_folder", &json!({"path": "Later"})).unwrap();
+        // The list is read before the operation reaches the server.
+        let mut c = connect(&store, &a).unwrap();
+        assert!(sync_folder_list(&store, &mut c, &a).unwrap().is_empty());
+        c.logout();
+        assert!(store.folder(id).is_some());
+        round(&store, &a);
+        assert!(srv.folders(ALICE).iter().any(|f| f == "Later"));
     }
 }

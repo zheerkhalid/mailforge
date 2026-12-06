@@ -78,7 +78,11 @@ pub enum Trust {
     Unverified,
     /// DMARC or DKIM/SPF failed: the sender may be forged.
     Failed,
-    /// No Authentication-Results header.
+    /// The message came through a server, but none of its sender checks were
+    /// written by the account's own servers (or they are where the sender
+    /// could have put them): nothing is claimed.
+    NotChecked,
+    /// Nothing to check (mail that did not arrive from outside, such as Sent).
     Unknown,
 }
 
@@ -156,12 +160,8 @@ fn verdict_of(word: &str) -> Verdict {
     }
 }
 
-/// Reads Authentication-Results headers (RFC 8601). Only the topmost header
-/// is used: lower ones may have been added by the sender to look trustworthy.
-pub fn parse_auth_results(headers: &[String]) -> AuthResults {
-    let mut a = AuthResults::default();
-    let Some(h) = headers.first() else { return a };
-    // Drop comments in parentheses.
+/// Drops comments in parentheses (RFC 5322 CFWS), keeping quoted text.
+fn strip_comments(h: &str) -> String {
     let mut clean = String::with_capacity(h.len());
     let mut depth = 0;
     for c in h.chars() {
@@ -172,7 +172,24 @@ pub fn parse_auth_results(headers: &[String]) -> AuthResults {
             _ => {}
         }
     }
-    for clause in clean.split(';').skip(1) {
+    clean
+}
+
+/// One Authentication-Results header (RFC 8601): its authserv-id (`None`
+/// when the header has none, as Microsoft writes them) and its results.
+pub fn parse_auth_header(h: &str) -> (Option<String>, AuthResults) {
+    let mut a = AuthResults::default();
+    let clean = strip_comments(h);
+    let mut clauses = clean.split(';');
+    let first = clauses.next().unwrap_or("").trim();
+    // "authserv-id [version]"; a header without one starts with "method=result".
+    let (id, rest): (Option<String>, Vec<&str>) = if first.contains('=') {
+        (None, std::iter::once(first).chain(clauses).collect())
+    } else {
+        let id = first.split_whitespace().next().map(|w| w.trim_end_matches('.').to_ascii_lowercase()).filter(|w| !w.is_empty());
+        (id, clauses.collect())
+    };
+    for clause in rest {
         let clause = clause.trim();
         let mut words = clause.split_whitespace();
         let Some(first) = words.next() else { continue };
@@ -197,7 +214,124 @@ pub fn parse_auth_results(headers: &[String]) -> AuthResults {
             _ => {}
         }
     }
-    a
+    (id, a)
+}
+
+/// Reads the topmost Authentication-Results header without asking who
+/// wrote it. Anyone can put such a header into a message, so this is NOT
+/// what the trust badge shows (see [`Parsed::sender_trust`]); the junk
+/// filter uses it as one hint among many.
+pub fn parse_auth_results(headers: &[String]) -> AuthResults {
+    headers.first().map(|h| parse_auth_header(h).1).unwrap_or_default()
+}
+
+/// Which Authentication-Results headers to believe for one account: those
+/// written by the account's own receiving servers.
+///
+/// A header counts only when
+/// - its authserv-id is one of [`AuthTrust::ids`] (or a host under one), and
+/// - it sits above the point where the message entered those servers: the
+///   Received headers are read from the top; the first one written by a
+///   server with a trusted name starts the trusted part, and the first one
+///   written by any other server ends it. Headers below that point were in
+///   the message before it reached the account's servers, so the sender
+///   could have written them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthTrust {
+    /// Lower-case authserv-ids or domains.
+    pub ids: Vec<String>,
+    /// Microsoft 365 / Outlook.com write the header without an authserv-id.
+    /// Such a header is then believed when it sits in the trusted part.
+    pub allow_missing_id: bool,
+}
+
+/// Mail services whose servers sign their results with another domain than
+/// the one in their IMAP host name.
+const PROVIDER_IDS: [(&str, &[&str]); 12] = [
+    ("gmail.com", &["google.com"]),
+    ("googlemail.com", &["google.com"]),
+    ("outlook.com", &["outlook.com", "office365.com", "hotmail.com"]),
+    ("office365.com", &["outlook.com", "office365.com"]),
+    ("hotmail.com", &["outlook.com", "hotmail.com"]),
+    ("live.com", &["outlook.com", "hotmail.com"]),
+    ("me.com", &["icloud.com", "apple.com"]),
+    ("mac.com", &["icloud.com", "apple.com"]),
+    ("aol.com", &["yahoo.com", "aol.com"]),
+    ("fastmail.com", &["messagingengine.com"]),
+    ("zoho.com", &["zohomail.com"]),
+    ("zoho.eu", &["zohomail.eu"]),
+];
+
+/// "imap.mail.example.co.uk" -> "example.co.uk"; `None` for addresses and
+/// names without a dot.
+pub fn base_domain(host: &str) -> Option<String> {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || !h.contains('.') || h.parse::<std::net::IpAddr>().is_ok() || h.starts_with('[') || h.contains(':') {
+        return None;
+    }
+    let labels: Vec<&str> = h.split('.').collect();
+    let n = labels.len();
+    // Two-letter country domains often have a second level of their own (co.uk, com.au).
+    let second_level = n >= 3 && labels[n - 1].len() == 2 && ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or", "go"].contains(&labels[n - 2]);
+    let take = if second_level { 3 } else { 2 };
+    Some(labels[n.saturating_sub(take)..].join("."))
+}
+
+impl AuthTrust {
+    /// The ids for an account: the ones set in its settings, or else learned
+    /// from its server names (and the provider's known signing domain).
+    pub fn for_account(a: &crate::account::Account) -> AuthTrust {
+        let configured: Vec<String> = a.authserv_ids.iter().map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+        if !configured.is_empty() {
+            return AuthTrust { ids: configured, allow_missing_id: false };
+        }
+        let mut ids: Vec<String> = Vec::new();
+        let mut add = |d: String| {
+            if !ids.contains(&d) {
+                ids.push(d);
+            }
+        };
+        for host in [&a.incoming.host, &a.outgoing.host] {
+            if let Some(d) = base_domain(host) {
+                for (k, extra) in PROVIDER_IDS {
+                    if d == k {
+                        extra.iter().for_each(|e| add(e.to_string()));
+                    }
+                }
+                add(d);
+            }
+        }
+        let allow_missing_id = ids.iter().any(|d| d == "outlook.com" || d == "office365.com");
+        AuthTrust { ids, allow_missing_id }
+    }
+
+    /// Whether `host` (an authserv-id or a server name) belongs to the account's servers.
+    pub fn matches(&self, host: &str) -> bool {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        !h.is_empty() && self.ids.iter().any(|id| h == *id || h.ends_with(&format!(".{id}")))
+    }
+}
+
+/// The server that wrote a Received header (the host after "by"), or
+/// `None` when it gave only an address or no name.
+pub fn received_by(value: &str) -> Option<String> {
+    let clean = strip_comments(value);
+    let mut words = clean.split_whitespace();
+    while let Some(w) = words.next() {
+        if w.eq_ignore_ascii_case("by") {
+            let host = words.next()?.trim_end_matches(';').trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() || host.starts_with('[') || host.contains(':') || host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
+                return None;
+            }
+            // Names inside a provider's own network say nothing about who wrote the header.
+            let tld = host.rsplit('.').next().unwrap_or("");
+            if ["internal", "local", "localdomain", "lan", "home", "corp", "intranet", "private", "localhost"].contains(&tld) {
+                return None;
+            }
+            return Some(host);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -250,7 +384,10 @@ pub struct Parsed {
     pub attachments: Vec<Attachment>,
     pub unsubscribe: Unsubscribe,
     pub list_id: Option<String>,
-    pub auth: AuthResults,
+    /// The topmost Authentication-Results header, whoever wrote it. Only a
+    /// hint for the junk filter: use [`Parsed::sender_trust`] for anything
+    /// shown to the user.
+    pub auth_unverified: AuthResults,
     /// A text/calendar part (meeting invitation).
     pub calendar: Option<String>,
     /// OpenPGP: multipart/encrypted or an inline PGP MESSAGE.
@@ -272,6 +409,66 @@ impl Parsed {
             .chain(self.bcc.iter())
             .map(|m| m.email.to_lowercase())
             .collect()
+    }
+
+    /// The sender checks written by the account's own servers (see
+    /// [`AuthTrust`]), or `None` when there are none to believe. For each
+    /// check, the topmost trusted result counts.
+    pub fn trusted_auth(&self, trust: &AuthTrust) -> Option<AuthResults> {
+        let mut inside = false;
+        let mut found: Vec<AuthResults> = Vec::new();
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case("Received") {
+                match received_by(value) {
+                    Some(h) if trust.matches(&h) => inside = true,
+                    // Written outside the account's servers: everything
+                    // below came with the message.
+                    Some(_) => break,
+                    None if inside => break,
+                    None => {}
+                }
+            } else if name.eq_ignore_ascii_case("Authentication-Results") {
+                let (id, r) = parse_auth_header(value);
+                let ok = match &id {
+                    Some(i) => trust.matches(i),
+                    None => trust.allow_missing_id,
+                };
+                if ok {
+                    found.push(r);
+                }
+            }
+        }
+        if !inside || found.is_empty() {
+            return None;
+        }
+        let mut out = AuthResults::default();
+        for r in &found {
+            if out.dkim == Verdict::None && r.dkim != Verdict::None {
+                out.dkim = r.dkim;
+                out.dkim_domain = r.dkim_domain.clone();
+            }
+            if out.spf == Verdict::None {
+                out.spf = r.spf;
+            }
+            if out.dmarc == Verdict::None {
+                out.dmarc = r.dmarc;
+            }
+        }
+        Some(out)
+    }
+
+    /// What the trust badge says about the sender of this message.
+    pub fn sender_trust(&self, trust: &AuthTrust) -> Trust {
+        let from_domain = self.from.as_ref().map(|f| crate::util::domain_of(&f.email)).unwrap_or_default();
+        let came_from_outside = self.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("Received") || n.eq_ignore_ascii_case("Authentication-Results"));
+        match self.trusted_auth(trust) {
+            Some(a) => match a.trust(&from_domain) {
+                Trust::Unknown => Trust::NotChecked,
+                t => t,
+            },
+            None if came_from_outside => Trust::NotChecked,
+            None => Trust::Unknown,
+        }
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -498,7 +695,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
         .filter(|(n, _)| n.eq_ignore_ascii_case("Authentication-Results"))
         .map(|(_, v)| v.clone())
         .collect();
-    p.auth = parse_auth_results(&auth);
+    p.auth_unverified = parse_auth_results(&auth);
     if let Some(v) = p.header("List-Unsubscribe") {
         let v = v.to_string();
         p.unsubscribe = parse_list_unsubscribe(&v, p.header("List-Unsubscribe-Post"));
@@ -631,7 +828,7 @@ JVBERi0xLjQK\r\n\
         let listed = p.listed_attachments();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].mime, "application/pdf");
-        assert_eq!(p.auth.trust("example.test"), Trust::Verified);
+        assert_eq!(p.auth_unverified.trust("example.test"), Trust::Verified);
         assert!(p.unsubscribe.one_click);
         assert_eq!(p.unsubscribe.https.as_deref(), Some("https://lists.example.test/u/123"));
         assert_eq!(p.unsubscribe.mailto.as_deref(), Some("mailto:leave@lists.example.test"));
@@ -788,6 +985,87 @@ JVBERi0xLjQK\r\n\
         assert_eq!(parse_auth_results(&[]).trust("x.test"), Trust::Unknown);
         let a = parse_auth_results(&["mx; dkim=pass header.d=example.test; dmarc=pass".into()]);
         assert_eq!(AuthResults::decode(&a.encode()), a);
+    }
+
+    fn account(imap: &str, smtp: &str) -> crate::account::Account {
+        let mut a = crate::account::Account::default();
+        a.incoming.host = imap.into();
+        a.outgoing.host = smtp.into();
+        a
+    }
+
+    fn trust_of(headers: &str, a: &crate::account::Account) -> Trust {
+        let raw = format!("{headers}From: Bank <service@bank.example>\r\nTo: me@mail.example\r\nSubject: hi\r\n\r\nhello\r\n");
+        parse(raw.as_bytes()).unwrap().sender_trust(&AuthTrust::for_account(a))
+    }
+
+    const PASS: &str = "dkim=pass header.d=bank.example; spf=pass smtp.mailfrom=bank.example; dmarc=pass header.from=bank.example";
+
+    #[test]
+    fn only_the_receiving_servers_checks_are_believed() {
+        let a = account("imap.mail.example", "smtp.mail.example");
+        // Written by the account's own server, above the hop where the message arrived.
+        let ours = format!("Authentication-Results: mx1.mail.example; {PASS}\r\nReceived: from out.bank.example (out.bank.example [192.0.2.7]) by mx1.mail.example with ESMTPS id 1; Sat, 05 Dec 2026 10:00:00 +0000\r\n");
+        assert_eq!(trust_of(&ours, &a), Trust::Verified);
+        // Another server's id: not believed.
+        let other = format!("Authentication-Results: mx.attacker.example; {PASS}\r\nReceived: from x by mx1.mail.example; Sat, 05 Dec 2026 10:00:00 +0000\r\n");
+        assert_eq!(trust_of(&other, &a), Trust::NotChecked);
+        // The right id, but below the hop where the message entered the
+        // account's servers: the sender wrote it.
+        let forged = format!("Received: from out.attacker.example by mx1.mail.example; Sat, 05 Dec 2026 10:00:00 +0000\r\nReceived: from pc by out.attacker.example; Sat, 05 Dec 2026 09:59:00 +0000\r\nAuthentication-Results: mx1.mail.example; {PASS}\r\n");
+        assert_eq!(trust_of(&forged, &a), Trust::NotChecked);
+        // The server did not say who it is (first hop elsewhere): not believed.
+        let nohop = format!("Authentication-Results: mx1.mail.example; {PASS}\r\nReceived: from pc by out.attacker.example; Sat, 05 Dec 2026 09:59:00 +0000\r\n");
+        assert_eq!(trust_of(&nohop, &a), Trust::NotChecked);
+        // No Received header at all: nothing vouches for the header's place.
+        assert_eq!(trust_of(&format!("Authentication-Results: mx1.mail.example; {PASS}\r\n"), &a), Trust::NotChecked);
+        // A forged pass below the server's own fail does not win.
+        let both = "Received: from out.attacker.example by mx1.mail.example; Sat, 05 Dec 2026 10:00:00 +0000\r\nAuthentication-Results: mx1.mail.example; dkim=fail header.d=bank.example; spf=fail; dmarc=fail header.from=bank.example\r\nAuthentication-Results: mx1.mail.example; dkim=pass header.d=bank.example; dmarc=pass\r\nReceived: from pc by out.attacker.example; Sat, 05 Dec 2026 09:59:00 +0000\r\n";
+        assert_eq!(trust_of(both, &a), Trust::Failed);
+        // Mail that never came in from outside (Sent, drafts): no badge.
+        assert_eq!(trust_of("", &a), Trust::Unknown);
+        // Hops inside the provider's network (private names, addresses only) are passed over.
+        let inner = format!("Received: from mx1.mail.example by store7.mail.internal (LMTP); Sat, 05 Dec 2026 10:00:01 +0000\r\nReceived: by 10.0.0.5 with SMTP id x; Sat, 05 Dec 2026 10:00:01 +0000\r\nAuthentication-Results: mx1.mail.example; {PASS}\r\nReceived: from out.bank.example by mx1.mail.example; Sat, 05 Dec 2026 10:00:00 +0000\r\n");
+        assert_eq!(trust_of(&inner, &a), Trust::Verified);
+    }
+
+    #[test]
+    fn provider_layouts_and_settings() {
+        // Gmail: imap.gmail.com, results signed by mx.google.com below Google's Received.
+        let gmail = account("imap.gmail.com", "smtp.gmail.com");
+        let h = format!("Received: by 2002:a05:7300:1234 with SMTP id x; Sat, 05 Dec 2026 10:00:01 +0000\r\nARC-Authentication-Results: i=1; mx.google.com; {PASS}\r\nReceived: from out.bank.example (out.bank.example. [192.0.2.7]) by mx.google.com with ESMTPS id y; Sat, 05 Dec 2026 10:00:00 +0000\r\nReceived-SPF: pass (google.com: domain of bank.example designates 192.0.2.7 as permitted sender)\r\nAuthentication-Results: mx.google.com; {PASS}\r\n");
+        assert_eq!(trust_of(&h, &gmail), Trust::Verified);
+        // Microsoft writes no authserv-id; believed only for Microsoft accounts.
+        let ms = "Received: from AM0PR01MB1234.eurprd01.prod.outlook.com (2603:10a6::1) by AM0PR01MB5678.eurprd01.prod.outlook.com with HTTPS; Sat, 05 Dec 2026 10:00:01 +0000\r\nAuthentication-Results: spf=pass (sender IP is 192.0.2.7) smtp.mailfrom=bank.example; dkim=pass (signature was verified) header.d=bank.example;dmarc=pass action=none header.from=bank.example;compauth=pass reason=100\r\nReceived: from out.bank.example (192.0.2.7) by AM4PEPF00001.mail.protection.outlook.com (10.0.0.1) with ESMTPS; Sat, 05 Dec 2026 10:00:00 +0000\r\n";
+        assert_eq!(trust_of(ms, &account("outlook.office365.com", "smtp.office365.com")), Trust::Verified);
+        let mut other = account("imap.mail.example", "smtp.mail.example");
+        assert_eq!(trust_of(ms, &other), Trust::NotChecked);
+        // A name set in the account settings replaces the learned ones.
+        let fm = format!("Authentication-Results: mx6.messagingengine.com; {PASS}\r\nReceived: from out.bank.example by mx6.messagingengine.com; Sat, 05 Dec 2026 10:00:00 +0000\r\n");
+        assert_eq!(trust_of(&fm, &other), Trust::NotChecked);
+        other.authserv_ids = vec!["messagingengine.com".into()];
+        assert_eq!(trust_of(&fm, &other), Trust::Verified);
+        // Fastmail is known.
+        assert_eq!(trust_of(&fm, &account("imap.fastmail.com", "smtp.fastmail.com")), Trust::Verified);
+        // An old account file without the setting still reads.
+        let a: crate::account::Account = serde_json::from_str(r#"{"name":"x","kind":"Imap","incoming":{"host":"h","port":1,"security":"Tls","username":"u","auth":"Password"},"outgoing":{"host":"h","port":1,"security":"Tls","username":"u","auth":"Password"},"identities":[]}"#).unwrap();
+        assert!(a.authserv_ids.is_empty());
+    }
+
+    #[test]
+    fn host_names() {
+        assert_eq!(base_domain("imap.mail.example.co.uk").as_deref(), Some("example.co.uk"));
+        assert_eq!(base_domain("imap.gmail.com").as_deref(), Some("gmail.com"));
+        assert_eq!(base_domain("127.0.0.1"), None);
+        assert_eq!(base_domain("localhost"), None);
+        assert_eq!(received_by("from a (b [1.2.3.4]) by MX.Example.com (Postfix) with ESMTPS id 1; date").as_deref(), Some("mx.example.com"));
+        assert_eq!(received_by("by 2002:a05:7300:1234 with SMTP id x; date"), None);
+        assert_eq!(received_by("from x by [192.0.2.1] with SMTP"), None);
+        assert_eq!(received_by("from x by box.local with LMTP"), None);
+        let (id, r) = parse_auth_header("mx.example.com 1; dkim=pass header.d=a.example");
+        assert_eq!(id.as_deref(), Some("mx.example.com"));
+        assert_eq!(r.dkim, Verdict::Pass);
+        assert_eq!(parse_auth_header("spf=pass smtp.mailfrom=a.example").0, None);
     }
 
     #[test]

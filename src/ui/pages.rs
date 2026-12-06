@@ -1228,6 +1228,8 @@ impl App {
         let title = match &modal {
             Modal::Link { .. } => "Open this link?",
             Modal::ConfirmDelete(_) => "Delete?",
+            Modal::ConfirmPermanentDelete(_) => "Delete for good?",
+            Modal::MaybeSent { .. } => "Send again?",
             Modal::Shortcuts => "Keyboard shortcuts",
             Modal::About => "About MailForge",
             Modal::NewFolder { .. } => "New folder",
@@ -1287,6 +1289,43 @@ impl App {
                                 keep = false;
                             }
                             if widgets::ghost_button(ui, "Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                    }
+                    Modal::ConfirmPermanentDelete(ids) => {
+                        ui.label(format!("{} will be deleted for good. This cannot be undone.", plural(ids.len(), "message", "messages")));
+                        row_buttons(ui, |ui| {
+                            if widgets::danger_button(ui, "Delete for good", true).clicked() {
+                                let ids = ids.clone();
+                                self.delete_permanently(&ids);
+                                keep = false;
+                            }
+                            if widgets::ghost_button(ui, "Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                keep = false;
+                            }
+                        });
+                    }
+                    Modal::MaybeSent { outbox, subject } => {
+                        let subject = if subject.is_empty() { "(no subject)".to_string() } else { subject.clone() };
+                        ui.label(format!("\"{subject}\" may already have been sent: the connection to the server ended (or MailForge stopped) just as it was being sent, and it was not found in your Sent folder."));
+                        ui.label(RichText::new("If you send it again, the recipients may get it twice.").color(p.muted));
+                        row_buttons(ui, |ui| {
+                            if widgets::primary_button(ui, "Send again", true).clicked() {
+                                crate::sync::retry_send(&self.store, *outbox);
+                                if let Some(e) = &self.engine {
+                                    e.poke_outbox();
+                                }
+                                keep = false;
+                            }
+                            if widgets::ghost_button(ui, "It was sent, don't send").clicked() {
+                                crate::sync::confirm_sent(&self.store, *outbox);
+                                if let Some(e) = &self.engine {
+                                    e.command_all(crate::sync::Command::Flush);
+                                }
+                                keep = false;
+                            }
+                            if widgets::ghost_button(ui, "Decide later").on_hover_text("It stays in the Outbox").clicked() {
                                 keep = false;
                             }
                         });
@@ -1568,11 +1607,20 @@ impl App {
                                 ui.label(RichText::new(format!("To {}", o.recipients.join(", "))).color(p.muted));
                                 if o.status == "failed" {
                                     ui.label(RichText::new(format!("Not sent: {}", o.error)).color(p.danger));
+                                } else if o.status == "ask" {
+                                    ui.label(RichText::new("May already have been sent (not found in Sent). Send it again?").color(p.warn));
+                                } else if o.status == "unsure" {
+                                    ui.label(RichText::new("May already have been sent: checking your Sent folder…").color(p.warn));
+                                } else if o.status == "sending" || o.status == "data" {
+                                    ui.label(RichText::new("Sending…").color(p.faint));
                                 } else {
                                     ui.label(RichText::new(format!("Sends {}", crate::util::long_date(o.send_at, off))).color(p.faint));
                                 }
                                 row_buttons(ui, |ui| {
-                                    if o.status == "failed" && widgets::ghost_button(ui, "Try again").clicked() {
+                                    if o.status == "ask" && widgets::ghost_button(ui, "It was sent").clicked() {
+                                        crate::sync::confirm_sent(&self.store, o.id);
+                                    }
+                                    if matches!(o.status.as_str(), "failed" | "ask") && widgets::ghost_button(ui, if o.status == "ask" { "Send again" } else { "Try again" }).clicked() {
                                         let _ = crate::sync::retry_send(&self.store, o.id);
                                         if let Some(e) = &self.engine {
                                             e.poke_outbox();

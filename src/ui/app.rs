@@ -51,6 +51,10 @@ pub(crate) enum SettingsTab {
 pub(crate) enum Modal {
     Link { url: String, mismatch: Option<String> },
     ConfirmDelete(Vec<i64>),
+    /// Shift+Delete, or Delete where the account has no Trash: gone for good.
+    ConfirmPermanentDelete(Vec<i64>),
+    /// A message may already have been sent: send it again?
+    MaybeSent { outbox: i64, subject: String },
     Shortcuts,
     About,
     NewFolder { account: i64, parent: Option<i64>, name: String },
@@ -150,6 +154,8 @@ pub struct App {
     quitting: bool,
     last_tray_unread: i64,
     snooze_check: Instant,
+    /// Outbox rows the user was already asked about in this session.
+    pub(crate) asked_unsure: HashSet<i64>,
     pub(crate) view_name: Option<String>,
     first_frame: bool,
     pub(crate) pending_attach: Vec<PathBuf>,
@@ -300,6 +306,7 @@ impl App {
             quitting: false,
             last_tray_unread: -1,
             snooze_check: Instant::now(),
+            asked_unsure: HashSet::new(),
             view_name: options.view.clone(),
             first_frame: true,
             pending_attach: Vec::new(),
@@ -483,6 +490,10 @@ impl App {
         if ids.is_empty() {
             return;
         }
+        if crate::actions::delete_is_permanent(&self.store, &ids) {
+            self.modal = Some(Modal::ConfirmPermanentDelete(ids));
+            return;
+        }
         if self.settings.confirm_delete && !confirmed {
             self.modal = Some(Modal::ConfirmDelete(ids));
             return;
@@ -490,11 +501,35 @@ impl App {
         self.delete_ids(&ids);
     }
 
+    pub(crate) fn do_delete_permanently(&mut self, confirmed: bool) {
+        let ids = self.action_ids();
+        if ids.is_empty() {
+            return;
+        }
+        if !confirmed {
+            self.modal = Some(Modal::ConfirmPermanentDelete(ids));
+            return;
+        }
+        self.delete_permanently(&ids);
+    }
+
+    pub(crate) fn delete_permanently(&mut self, ids: &[i64]) {
+        match crate::actions::expunge(&self.store, ids) {
+            Ok(()) => self.toast(plural(ids.len(), "message deleted for good", "messages deleted for good")),
+            Err(e) => self.error(e),
+        }
+        self.after_change(true);
+    }
+
     pub(crate) fn delete_ids(&mut self, ids: &[i64]) {
         let before = self.moves_of(ids);
-        let permanent = before.iter().any(|(_, f)| self.folder(*f).is_some_and(|f| matches!(f.role, Role::Trash | Role::Junk)));
+        // Deleting in Trash (or where there is no Trash) removes for good:
+        // that needs its own confirmation.
+        if crate::actions::delete_is_permanent(&self.store, ids) {
+            self.modal = Some(Modal::ConfirmPermanentDelete(ids.to_vec()));
+            return;
+        }
         match crate::actions::delete(&self.store, ids) {
-            Ok(()) if permanent => self.toast(plural(ids.len(), "message deleted for good", "messages deleted for good")),
             Ok(()) => self.toast_undo(plural(ids.len(), "message moved to Trash", "messages moved to Trash"), Undo::Move(before)),
             Err(e) => self.error(e),
         }
@@ -706,9 +741,7 @@ impl App {
                     s.progress = None;
                 }
                 Event::BodyReady { id } => {
-                    if self.reader.focused == Some(id) {
-                        self.reader.body_loaded(&self.store, id);
-                    }
+                    self.body_loaded(id);
                     refresh = true;
                 }
                 Event::BodyFailed { id, message } => {
@@ -725,6 +758,22 @@ impl App {
                 }
                 Event::SendFailed { subject, message, .. } => {
                     self.error(format!("Could not send \"{subject}\": {message}"));
+                    refresh = true;
+                }
+                Event::SendUnsure { outbox, subject } => {
+                    if self.modal.is_none() && self.asked_unsure.insert(outbox) {
+                        self.modal = Some(Modal::MaybeSent { outbox, subject });
+                    }
+                    refresh = true;
+                }
+                Event::FolderRemoved { folder, kept, to, .. } => {
+                    if kept > 0 {
+                        self.toast(format!(
+                            "The folder \"{folder}\" was deleted on the server. Its {} kept in Local folders > {}.",
+                            plural(kept, "downloaded message is", "downloaded messages are"),
+                            to.replace('/', " > ")
+                        ));
+                    }
                     refresh = true;
                 }
                 Event::Changed => refresh = true,
@@ -882,10 +931,7 @@ impl App {
             self.do_delete(false);
         }
         if has_sel && (shift(Key::Delete)) {
-            let ids = self.action_ids();
-            let _ = crate::actions::expunge(&self.store, &ids);
-            self.toast("Deleted for good");
-            self.after_change(true);
+            self.do_delete_permanently(false);
         }
         if has_sel && plain(Key::E) {
             self.do_archive();
@@ -1346,6 +1392,13 @@ impl App {
     fn periodic(&mut self) {
         if self.snooze_check.elapsed() > Duration::from_secs(30) {
             self.snooze_check = Instant::now();
+            // A message that may already have been sent waits for an answer.
+            if self.modal.is_none() {
+                if let Some(o) = crate::sync::outbox(&self.store).into_iter().find(|o| o.status == "ask" && !self.asked_unsure.contains(&o.id)) {
+                    self.asked_unsure.insert(o.id);
+                    self.modal = Some(Modal::MaybeSent { outbox: o.id, subject: o.subject });
+                }
+            }
             let woke = self.store.wake_snoozed(crate::util::now());
             if !woke.is_empty() {
                 self.toast(plural(woke.len(), "snoozed message is back", "snoozed messages are back"));

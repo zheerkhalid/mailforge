@@ -47,6 +47,9 @@ pub(crate) struct Wizard {
     cancel: Arc<AtomicBool>,
     /// Editing an existing account (its id).
     pub editing: Option<i64>,
+    /// The receiving server names for sender checks, comma separated
+    /// (empty: learned from the server names).
+    pub authserv: String,
 }
 
 impl Default for Wizard {
@@ -69,6 +72,7 @@ impl Default for Wizard {
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             editing: None,
+            authserv: String::new(),
         }
     }
 }
@@ -149,6 +153,7 @@ impl Wizard {
                 w.client_secret = secret.unwrap_or_default();
             }
         }
+        w.authserv = a.authserv_ids.join(", ");
         w.account = a;
         Some(w)
     }
@@ -204,6 +209,7 @@ impl Wizard {
         if !self.use_oauth {
             a.oauth = a.oauth.filter(|_| false);
         }
+        a.authserv_ids = self.authserv.split([',', ' ', ';']).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
         if self.editing.is_none() {
             let n = store.accounts().len();
             a.color = crate::account::ACCOUNT_COLORS[n % crate::account::ACCOUNT_COLORS.len()];
@@ -682,5 +688,14 @@ fn manual_form(ui: &mut Ui, w: &mut Wizard) {
             }
         });
         ui.checkbox(&mut w.account.enabled, "Account turned on");
+        ui.add_space(10.0);
+        ui.label(RichText::new("Sender checks").font(semibold(15.0)));
+        ui.label(RichText::new("The badge next to the sender only believes checks (Authentication-Results) written by your own mail server, which names itself in them. Leave this empty to use the server names above.").color(p.muted));
+        let learned = crate::mime::AuthTrust::for_account(&Account { authserv_ids: Vec::new(), ..w.account.clone() });
+        let hint = if learned.ids.is_empty() { "For example mx.example.com".to_string() } else { format!("Now: {}", learned.ids.join(", ")) };
+        ui.horizontal(|ui| {
+            ui.label("Receiving server name");
+            ui.add(egui::TextEdit::singleline(&mut w.authserv).desired_width(300.0).hint_text(hint));
+        });
     }
 }

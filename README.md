@@ -10,11 +10,11 @@ An email program for Windows, written in **Rust**.
 MailForge reads and sends mail from any provider that offers IMAP or POP3 and SMTP. It keeps a copy on your PC that you can search instantly, blocks tracking pictures and checks senders. Kurdish, Arabic and other right-to-left text is shown with joined letters and in the right order.
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-14B8A6?style=for-the-badge" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.2-14B8A6?style=for-the-badge" />
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-13.4%20MB-14B8A6?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-13.5%20MB-14B8A6?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,7 +22,7 @@ MailForge reads and sends mail from any provider that offers IMAP or POP3 and SM
   <img alt="OpenPGP" src="https://img.shields.io/badge/OpenPGP-sign%20%2B%20encrypt-3B82F6?style=flat-square" />
   <img alt="Right to left" src="https://img.shields.io/badge/Kurdish%20%2F%20Arabic-right%20to%20left-8B5CF6?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-211%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-221%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -63,8 +63,8 @@ MailForge reads and sends mail from any provider that offers IMAP or POP3 and SM
 ### 📖 Reading
 - Three panes side by side, list above message, or list only; comfortable or compact rows
 - Messages grouped into conversations, across folders
-- Formatted mail shown in a locked-down viewer: no scripts, no remote pictures until you allow them, trackers removed
-- Warnings for failed sender checks (DMARC/DKIM/SPF) and for links whose text points somewhere else
+- Formatted mail shown in a locked-down viewer: no scripts, no remote pictures until you allow them, trackers removed. Big messages are prepared in the background, so the window never waits for them
+- A sender badge (Verified / Not verified / Failed / Not checked) from the checks of your own mail server only, and warnings for links whose text points somewhere else
 - Attachments: open, save, save all; a warning before programs and other risky files
 - Meeting invitations with Accept, Maybe and Decline
 - Print, save as PDF, save as .eml, view source
@@ -188,7 +188,16 @@ Your mail, settings and keys are kept in `%LOCALAPPDATA%\MailForge`. Uninstallin
 
 - **What is not included:** Exchange-only accounts (EWS or Microsoft Graph without IMAP), a calendar (invitations can be answered, but there is no calendar view), chat, newsgroups and RSS. S/MIME signatures and encryption are not supported yet; OpenPGP is.
 - Spell checking in the editor comes from the Windows web viewer and follows your Windows language settings.
-- Sender checks are read from the `Authentication-Results` header your own mail server adds; MailForge does not do DNS lookups for them.
+- **Sender badge.** Sender checks (DMARC/DKIM/SPF) are read from the `Authentication-Results` header your own mail server adds; MailForge does not do DNS lookups for them. Anyone can write such a header into a message, so a header only counts when
+  - it names your account's receiving server (its *authserv-id*): learned from the account's server names (for example `imap.example.com` → anything under `example.com`; Gmail, Outlook/Microsoft 365, iCloud, Yahoo/AOL, Fastmail and Zoho are known), or set by hand under *Settings → Accounts → Server settings → Receiving server name*, and
+  - it sits above the point where the message entered your provider's servers: `Received` headers are read from the top; the first one written by your provider's server starts the trusted part and the first one written by any other server ends it. Headers below that point came with the message and are ignored.
+
+  When no header passes both tests, the badge says **Not checked** instead of guessing. This relies on your provider adding a `Received` header when it accepts mail, which every mail server does; mail you imported from files usually shows *Not checked*.
+- **Pictures from senders you allow** load by themselves only when the sender is **Verified** by the badge (DMARC, or DKIM for the sender's own domain). Otherwise you are asked again, because anyone can put an allowed address into *From*.
+- **Sending is never repeated by itself.** MailForge records when the end of a message is about to go to the server. If the connection breaks at that moment, or MailForge stops, it looks for the message's Message-ID in your Sent folder; if it is not there it asks *"This message may already have been sent: send again?"* instead of sending a second copy.
+- **Folders deleted on the server** (by another program or on the web) are not deleted here silently: their downloaded messages move to *Local folders → Removed from server*, which you can delete when you no longer need it. Messages that were never downloaded (headers only) cannot be kept.
+- **Delete** moves to Trash everywhere, Junk included. Deleting in Trash, **Shift+Delete**, and Delete in Junk on a server without a Trash folder remove mail for good, and always ask first.
+- **Big mailboxes.** Tested with 100 000 messages: lists, conversations and search answer in well under a second, and synchronising holds a few MB of memory at a time whatever the folder size (fetched in slices of 2 000).
 - A notification clicked after MailForge was closed does not start it again.
 - Formatted mail and the editor need the Microsoft Edge WebView2 runtime, which Windows 10 and 11 normally have. Without it, MailForge falls back to its simple viewer and a plain-text editor.
 - The folders of another mail program can be imported by pointing MailForge at its profile folder; MailForge never looks for them by itself.

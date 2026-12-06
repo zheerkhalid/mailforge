@@ -3,6 +3,27 @@
 All notable changes to MailForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-06
+
+Follow-up on the 1.0.1 review: the risks it left open.
+
+### Security
+
+- **The sender badge could be forged.** Any `Authentication-Results` header was believed, so a sender could write "dmarc=pass" into a forged message and get a green *Verified sender* badge. Now a header only counts when it names the account's own receiving server (learned from the server names, known for the large providers, or set under *Server settings → Receiving server name*) and sits above the point where the message entered that server, as shown by the `Received` headers. Anything else is ignored, and the badge then says **Not checked**.
+- **Pictures from an allowed sender could be triggered by anyone.** "Always show pictures from …" applied to whatever message carried that address in *From*. Pictures now load by themselves only when the badge verified the sender (DMARC, or DKIM for the sender's domain); otherwise MailForge asks again.
+
+### Fixed
+
+- **A message could be sent twice after a crash.** A message that was being sent when MailForge stopped was sent again on the next start, even if the server had already taken it. MailForge now records the moment the end of the message goes out; a message that may have been delivered is looked up in the Sent folder by Message-ID, and if it is not there you are asked whether to send it again. A connection that breaks right after the message was handed over is treated the same way instead of being retried.
+- **A folder deleted on the server deleted its mail here.** Its downloaded messages are now moved to *Local folders → Removed from server* (delete that folder to empty it), and a note says so.
+- **Delete in Junk deleted for good, and Shift+Delete did not ask.** Delete in Junk now moves to Trash like everywhere else (for good only when the server has no Trash). Deleting for good — Shift+Delete, or Delete in Trash — always asks first.
+- **Big formatted mail froze the window.** Reading, cleaning and laying out a message now happen on a worker thread while the reader shows "Preparing the message…". An 8 MB formatted message took 1.5 s of work, all of it on the window thread (the window did not respond); now that work runs on the worker, and the window thread spends 0.2 ms starting it, microseconds per frame waiting, and 5 ms handing the result to the viewer. The simple viewer (without WebView2) shows the first 3 000 paragraphs and 1 MB of source instead of laying out everything each frame.
+
+### Changed
+
+- **Less memory for big folders.** With 100 000 messages, synchronising held 55 MB (first download) and 63 MB (checking every flag) at its peak (the answers for every message at once, and a second copy of every flag answer). The server is now asked in slices of 2 000 messages and answers are not copied: 7 MB and 13 MB. Lists, conversations and search were already paged (under 1 MB for 500 rows, about 2 MB for 5 000).
+- Account settings have a *Sender checks → Receiving server name* field.
+
 ## [1.0.1] - 2026-12-05
 
 A review of security, data safety and robustness.

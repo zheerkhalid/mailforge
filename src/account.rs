@@ -177,6 +177,11 @@ pub struct Account {
     /// The server saves sent mail itself (Gmail), so no copy is uploaded.
     #[serde(default)]
     pub server_saves_sent: bool,
+    /// The names the account's receiving servers sign their
+    /// Authentication-Results headers with (authserv-id), e.g. "mx.example.com".
+    /// Empty: learned from the server names (see [`crate::mime::AuthTrust`]).
+    #[serde(default)]
+    pub authserv_ids: Vec<String>,
 }
 
 impl Default for Account {
@@ -193,6 +198,7 @@ impl Default for Account {
             color: default_color(),
             enabled: true,
             server_saves_sent: false,
+            authserv_ids: Vec::new(),
         }
     }
 }

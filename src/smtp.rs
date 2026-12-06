@@ -26,6 +26,10 @@ pub enum SendErrorKind {
     Rejected,
     /// Network or temporary server trouble: retry later.
     Temporary,
+    /// The whole message had been handed over when the connection broke,
+    /// before the server said whether it took it: it may have been sent.
+    /// Sending it again automatically could deliver it twice.
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +110,107 @@ pub fn send(server: &Server, creds: &Credentials, from: &str, recipients: &[Stri
     let envelope = Envelope::new(Some(from_addr), to).map_err(|e| rejected(e.to_string()))?;
     let t = transport(server, creds)?;
     t.send_raw(&envelope, raw).map(|_| ()).map_err(classify)
+}
+
+/// Sends like [`send`], but calls `before_commit` once everything except
+/// the end of the message has been accepted: from that moment on the server
+/// may deliver the message even if the connection then breaks. If
+/// `before_commit` returns false (the state could not be recorded), nothing
+/// is sent. A broken connection after that point is reported as
+/// [`SendErrorKind::Unknown`].
+pub fn send_tracked(server: &Server, creds: &Credentials, from: &str, recipients: &[String], raw: &[u8], before_commit: &mut dyn FnMut() -> bool) -> Result<(), SendError> {
+    use lettre::transport::smtp::client::SmtpConnection;
+    use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+    use lettre::transport::smtp::extension::{Extension, MailBodyParameter, MailParameter};
+    use lettre::transport::smtp::response::Severity;
+    let rejected = |m: String| SendError { kind: SendErrorKind::Rejected, message: m };
+    let temporary = |m: String| SendError { kind: SendErrorKind::Temporary, message: m };
+    let from_addr: Address = from.trim().parse().map_err(|_| rejected(format!("\"{from}\" is not a valid sender address.")))?;
+    let mut to: Vec<Address> = Vec::new();
+    for r in recipients {
+        let a: Address = r.trim().parse().map_err(|_| rejected(format!("\"{r}\" is not a valid email address.")))?;
+        if !to.contains(&a) {
+            to.push(a);
+        }
+    }
+    if to.is_empty() {
+        return Err(rejected("Add at least one recipient.".into()));
+    }
+    if server.security == Security::Plain && !server.plain_allowed() {
+        return Err(rejected("Unencrypted connections are only allowed to this computer.".into()));
+    }
+    let tls = || {
+        TlsParameters::builder(server.host.clone())
+            .dangerous_accept_invalid_certs(server.accept_invalid_certs)
+            .dangerous_accept_invalid_hostnames(server.accept_invalid_certs)
+            .build_native()
+            .map_err(|e| temporary(format!("Could not set up TLS: {e}")))
+    };
+    let hello = ClientId::Domain("localhost".into());
+    let wrapper = if server.security == Security::Tls { Some(tls()?) } else { None };
+    let mut conn = SmtpConnection::connect((server.host.as_str(), server.port), Some(Duration::from_secs(60)), &hello, wrapper.as_ref(), None).map_err(classify)?;
+    if server.security == Security::StartTls {
+        conn.starttls(&tls()?, &hello).map_err(classify)?;
+    }
+    match creds {
+        Credentials::Password { user, password } => {
+            conn.auth(&[Mechanism::Plain, Mechanism::Login], &LCred::new(user.clone(), password.clone())).map_err(classify)?;
+        }
+        Credentials::OAuth { user, token } => {
+            conn.auth(&[Mechanism::Xoauth2], &LCred::new(user.clone(), token.clone())).map_err(classify)?;
+        }
+        Credentials::None => {}
+    }
+    let mut options = Vec::new();
+    if !from_addr.to_string().is_ascii() || to.iter().any(|a| !a.to_string().is_ascii()) {
+        if !conn.server_info().supports_feature(Extension::SmtpUtfEight) {
+            conn.abort();
+            return Err(rejected("The server does not accept addresses with international letters (SMTPUTF8).".into()));
+        }
+        options.push(MailParameter::SmtpUtfEight);
+    }
+    if !raw.is_ascii() {
+        if !conn.server_info().supports_feature(Extension::EightBitMime) {
+            conn.abort();
+            return Err(rejected("The server does not accept 8-bit messages (8BITMIME).".into()));
+        }
+        options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+    let step = |conn: &mut SmtpConnection, r: Result<lettre::transport::smtp::response::Response, lettre::transport::smtp::Error>| {
+        r.map_err(|e| {
+            conn.abort();
+            classify(e)
+        })
+    };
+    let r = conn.command(Mail::new(Some(from_addr), options));
+    step(&mut conn, r)?;
+    for a in to {
+        let r = conn.command(Rcpt::new(a, Vec::new()));
+        step(&mut conn, r)?;
+    }
+    let r = conn.command(Data);
+    let r = step(&mut conn, r)?;
+    if r.code().severity != Severity::PositiveIntermediate {
+        conn.abort();
+        return Err(temporary(format!("Could not send right now: unexpected reply {}", r.code())));
+    }
+    if !before_commit() {
+        conn.abort();
+        return Err(temporary("Could not record the sending state; the message was not sent.".into()));
+    }
+    match conn.message(raw) {
+        Ok(r) if r.code().severity == Severity::PositiveCompletion => {
+            let _ = conn.quit();
+            Ok(())
+        }
+        // A 4xx or 5xx answer: the server did not take the message.
+        Err(e) if e.is_transient() || e.is_permanent() => Err(classify(e)),
+        Ok(r) => Err(SendError { kind: SendErrorKind::Unknown, message: format!("The server gave an unexpected answer ({}) after the message", r.code()) }),
+        Err(e) => {
+            conn.abort();
+            Err(SendError { kind: SendErrorKind::Unknown, message: format!("The connection broke after the message was handed over: {e}") })
+        }
+    }
 }
 
 /// Connects and signs in without sending anything (account setup check).

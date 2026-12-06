@@ -205,12 +205,25 @@ fn role_folder(store: &Store, account_id: i64, role: Role) -> Result<i64, String
     Ok(id)
 }
 
-/// Delete: to Trash, or for good when already in Trash or Junk.
+/// Whether [`delete`] would remove some of these messages for good: they
+/// are in Trash, or in Junk on a server without a Trash folder. The window
+/// asks before doing that.
+pub fn delete_is_permanent(store: &Store, ids: &[i64]) -> bool {
+    grouped(store, ids).into_iter().any(|((account, folder), _)| match store.folder(folder).map(|f| f.role).unwrap_or(Role::Other) {
+        Role::Trash => true,
+        Role::Junk => local_folder(store, account, Role::Trash).is_none(),
+        _ => false,
+    })
+}
+
+/// Delete: to Trash (from Junk as well), or for good when already in Trash
+/// or in Junk on a server that has no Trash folder.
 pub fn delete(store: &Store, ids: &[i64]) -> Result<(), String> {
     for ((account, folder), rows) in grouped(store, ids) {
         let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
         let role = store.folder(folder).map(|f| f.role).unwrap_or(Role::Other);
-        if matches!(role, Role::Trash | Role::Junk) {
+        let no_trash = role == Role::Junk && local_folder(store, account, Role::Trash).is_none();
+        if role == Role::Trash || no_trash {
             expunge(store, &ids)?;
         } else {
             let trash = role_folder(store, account, Role::Trash)?;
@@ -350,6 +363,13 @@ pub fn delete_folder(store: &Store, id: i64) -> Result<(), String> {
     }
     if kind_of(store, f.account_id) == Kind::Imap {
         store.push_op(f.account_id, "delete_folder", &json!({"path": f.path}))?;
+    } else {
+        // Local folders: the folders inside go too (for example
+        // "Removed from server" and everything kept under it).
+        let inner = format!("{}{}", f.path, f.delim);
+        for c in store.folders(f.account_id).into_iter().filter(|c| c.path.starts_with(&inner)) {
+            store.delete_folder(c.id)?;
+        }
     }
     store.delete_folder(id)
 }
@@ -419,6 +439,28 @@ y
         assert_eq!(s.pending_ops(), 0);
         assert_eq!(s.list(&store::View::Folder(inbox), Default::default(), false, 10).len(), 1);
         let _ = arch;
+    }
+
+    #[test]
+    fn delete_in_junk_goes_to_trash() {
+        let s = Store::open_temp("junkdel").unwrap();
+        let mut a = crate::account::Account { name: "I".into(), identities: vec![Identity { email: "me@example.test".into(), ..Default::default() }], ..Default::default() };
+        s.save_account(&mut a).unwrap();
+        let junk = s.upsert_folder(a.id, "Junk", "/", Role::Junk, false).unwrap();
+        let put = |uid: i64| s.insert_message(&store::NewMessage { account_id: a.id, folder_id: junk, uid, flags: 0, keywords: &[], size: 0, internal_date: 0, modseq: 0, raw: b"Subject: x\r\n\r\ny\r\n", full: true }).unwrap().0;
+        // No Trash on the server: deleting would be for good, so the window asks first.
+        let id = put(1);
+        assert!(delete_is_permanent(&s, &[id]));
+        let trash = s.upsert_folder(a.id, "Trash", "/", Role::Trash, false).unwrap();
+        assert!(!delete_is_permanent(&s, &[id]));
+        delete(&s, &[id]).unwrap();
+        let ops = s.ops(a.id);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].1, "move", "moved, not expunged");
+        assert_eq!(ops[0].2["dest"], trash);
+        // In Trash, deleting is for good.
+        let t = s.insert_message(&store::NewMessage { account_id: a.id, folder_id: trash, uid: 9, flags: 0, keywords: &[], size: 0, internal_date: 0, modseq: 0, raw: b"Subject: t\r\n\r\ny\r\n", full: true }).unwrap().0;
+        assert!(delete_is_permanent(&s, &[t]));
     }
 
     #[test]

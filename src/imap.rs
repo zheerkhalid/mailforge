@@ -879,13 +879,16 @@ impl Client {
         self.trace("C:", &format!("{tag} {shown}"));
         self.send(format!("{tag} {cmd}\r\n").as_bytes())?;
         let r = self.finish(&tag)?;
+        // The answers to a FETCH are the caller's, not news: copying them
+        // here held every message's flags twice during a resynchronisation.
+        let fetching = cmd.starts_with("FETCH") || cmd.starts_with("UID FETCH");
         // Keep mailbox-change notifications for the sync engine.
         for u in &r.0 {
             if matches!(u, Untagged::Exists(_) | Untagged::Expunge(_) | Untagged::Vanished { .. }) {
                 self.pending.push(u.clone());
             }
             if let Untagged::Fetch(f) = u {
-                if f.body.is_none() && f.header.is_none() && f.flags.is_some() {
+                if !fetching && f.body.is_none() && f.header.is_none() && f.flags.is_some() {
                     self.pending.push(u.clone());
                 }
             }

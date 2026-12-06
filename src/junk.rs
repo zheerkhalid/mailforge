@@ -37,7 +37,7 @@ pub fn tokens(raw: &[u8]) -> HashSet<String> {
         out.insert("h:html-only".into());
     }
     let from_domain = p.from.as_ref().map(|f| crate::util::domain_of(&f.email)).unwrap_or_default();
-    if p.auth.trust(&from_domain) == crate::mime::Trust::Failed {
+    if p.auth_unverified.trust(&from_domain) == crate::mime::Trust::Failed {
         out.insert("h:auth-failed".into());
     }
     out

@@ -690,6 +690,17 @@ impl Store {
     }
 
     /// The raw message, if downloaded.
+    /// Messages of a folder whose body is stored here.
+    pub fn ids_with_body(&self, folder_id: i64) -> Vec<i64> {
+        self.ids("SELECT id FROM messages WHERE folder_id=? AND blob IS NOT NULL", folder_id).unwrap_or_default()
+    }
+
+    /// The .eml file of a downloaded message.
+    pub fn raw_path(&self, id: i64) -> Option<PathBuf> {
+        let blob: Option<String> = self.conn.query_row("SELECT blob FROM messages WHERE id=?", [id], |r| r.get(0)).optional().ok()??;
+        Some(self.blob_path(&blob?))
+    }
+
     pub fn raw(&self, id: i64) -> Option<Vec<u8>> {
         let blob: Option<String> = self.conn.query_row("SELECT blob FROM messages WHERE id=?", [id], |r| r.get(0)).optional().ok()??;
         self.read_blob(&blob?)
@@ -752,7 +763,7 @@ impl Store {
                     parsed.in_reply_to.join(" "),
                     parsed.references.join(" "),
                     unsub,
-                    parsed.auth.encode(),
+                    parsed.auth_unverified.encode(),
                     m.modseq,
                     parsed.encrypted as i64,
                 ],

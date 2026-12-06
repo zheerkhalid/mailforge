@@ -7,13 +7,50 @@ use super::theme::{pal, regular, semibold, Icon, Palette};
 use super::web::Web;
 use super::widgets;
 use crate::html::{Block, BlockKind, Prepared};
-use crate::mime::{Parsed, Trust};
+use crate::mime::{AuthTrust, Parsed, Trust};
 use crate::settings::{MarkRead, Settings};
 use crate::store::{Store, Summary};
 use crate::webview::{Document, WebEvent};
 use eframe::egui::{self, vec2, Align2, Color32, CornerRadius, Frame, Margin, Rect, RichText, Sense, Stroke, Ui};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
+
+/// Blocks the simple viewer lays out; longer messages are cut there (the
+/// web viewer shows them whole).
+const NATIVE_MAX_BLOCKS: usize = 3000;
+/// Source text the simple viewer shows.
+const NATIVE_MAX_SOURCE: usize = 1024 * 1024;
+
+/// Where the bytes of the message to show come from.
+pub(crate) enum RawSource {
+    Bytes(Vec<u8>),
+    /// The stored .eml file (read on the worker, not the UI thread).
+    File(PathBuf),
+}
+
+/// Everything [`Shown::build`] needs, so that it can run off the UI thread.
+pub(crate) struct BuildInput {
+    pub id: i64,
+    pub raw: RawSource,
+    /// The store's folder: OpenPGP opens its own connection for the keyring.
+    pub dir: PathBuf,
+    /// Whose sender checks to believe (the message's account).
+    pub auth: AuthTrust,
+    /// The sender is on the "always show pictures" list.
+    pub remote_listed: bool,
+    /// "Show pictures" was clicked for this message.
+    pub allow_once: bool,
+    pub prefer_html: bool,
+    pub passphrases: Vec<String>,
+}
+
+/// A message being prepared on a worker thread.
+pub(crate) struct Building {
+    pub id: i64,
+    rx: Receiver<Option<Shown>>,
+}
 
 /// The focused message, ready to show.
 pub(crate) struct Shown {
@@ -35,6 +72,13 @@ pub(crate) struct Shown {
     pub pgp: Option<(bool, String)>,
     pub needs_passphrase: bool,
     pub rtl: bool,
+    /// The trust badge, from the checks of the account's own servers.
+    pub trust: Trust,
+    /// Remote pictures are loaded in this document.
+    pub allow_remote: bool,
+    /// The sender is on the "always show pictures" list, but this message's
+    /// sender could not be verified, so its pictures were not loaded.
+    pub listed_but_unverified: bool,
     images: HashMap<String, Option<egui::TextureHandle>>,
 }
 
@@ -44,6 +88,8 @@ pub(crate) struct Reader {
     pub summary: Option<Summary>,
     pub thread: Vec<Summary>,
     pub shown: Option<Shown>,
+    /// The focused message is being prepared off the UI thread.
+    pub building: Option<Building>,
     pub fetching: bool,
     pub body_error: Option<String>,
     pub show_source: bool,
@@ -107,14 +153,41 @@ pub(crate) fn signer_text(v: &crate::pgp::Verification, from_email: &str) -> (bo
 }
 
 impl Shown {
-    pub fn build(store: &Store, id: i64, raw: Vec<u8>, allow_remote: bool, prefer_html: bool, passphrases: &[String]) -> Shown {
+    /// Starts preparing a message on a worker thread. The result is picked
+    /// up by [`Reader::tick`]; `ctx` is asked to repaint when it is ready.
+    pub fn spawn(input: BuildInput, ctx: &egui::Context) -> Building {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = input.id;
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("prepare".into()).spawn(move || {
+            let _ = tx.send(Shown::build(input));
+            ctx.request_repaint();
+        });
+        Building { id, rx }
+    }
+
+    /// Parses, decrypts and cleans a message for display. Slow for big
+    /// formatted mail: call it through [`Shown::spawn`] from the window.
+    pub fn build(input: BuildInput) -> Option<Shown> {
+        let BuildInput { id, raw, dir, auth, remote_listed, allow_once, prefer_html, passphrases } = input;
+        let raw = match raw {
+            RawSource::Bytes(b) => b,
+            RawSource::File(p) => std::fs::read(p).ok()?,
+        };
         let outer = crate::mime::parse(&raw).unwrap_or_default();
+        let trust = outer.sender_trust(&auth);
+        // Pictures are loaded automatically only for a listed sender whose
+        // address was confirmed by the account's own servers: anyone can
+        // write a listed address into From.
+        let allow_remote = allow_once || (remote_listed && trust == Trust::Verified);
+        let listed_but_unverified = remote_listed && trust != Trust::Verified;
         let mut content = outer.clone();
         let mut content_raw = raw.clone();
         let mut pgp = None;
         let mut needs_passphrase = false;
-        if outer.encrypted {
-            match decrypt(store, &raw, passphrases) {
+        let store = if outer.encrypted || outer.signed { Store::open(&dir).ok() } else { None };
+        if let (true, Some(store)) = (outer.encrypted, &store) {
+            match decrypt(store, &raw, &passphrases) {
                 Ok((data, sig)) => {
                     content = crate::mime::parse(&data).unwrap_or_else(|| Parsed { text: Some(String::from_utf8_lossy(&data).to_string()), ..Default::default() });
                     content_raw = data;
@@ -129,7 +202,7 @@ impl Shown {
                     pgp = Some((false, if pass { "This message is encrypted. Enter your key's passphrase to read it.".into() } else { "This message is encrypted, and none of your keys can open it.".into() }));
                 }
             }
-        } else if outer.signed {
+        } else if let (true, Some(store)) = (outer.signed, &store) {
             if let Some((entity, sig)) = crate::pgp::find_signed(&raw) {
                 let publics = crate::keyring::all_public(store);
                 let refs: Vec<&str> = publics.iter().map(|s| s.as_str()).collect();
@@ -160,11 +233,12 @@ impl Shown {
         let sample = content.text.clone().unwrap_or_else(|| blocks.iter().take(5).map(|b| b.text()).collect::<Vec<_>>().join(" "));
         let rtl = crate::util::starts_rtl(&sample);
         let invite = content.calendar.as_deref().and_then(crate::ics::parse_invite);
-        Shown { id, raw, outer, content, content_raw, prepared, blocks, resources, html: use_html, invite, pgp, needs_passphrase, rtl, images: HashMap::new() }
+        Some(Shown { id, raw, outer, content, content_raw, prepared, blocks, resources, html: use_html, invite, pgp, needs_passphrase, rtl, trust, allow_remote, listed_but_unverified, images: HashMap::new() })
     }
 
     /// The page for the web view.
-    pub fn document(&self, dark: bool, allow_remote: bool, source: bool) -> Document {
+    pub fn document(&self, dark: bool, source: bool) -> Document {
+        let allow_remote = self.allow_remote;
         if source {
             let text = crate::util::html_escape(&String::from_utf8_lossy(&self.raw));
             let (bg, fg) = if dark { ("#161d23", "#e8eef2") } else { ("#ffffff", "#141f29") };
@@ -243,10 +317,11 @@ impl Reader {
         r.dirty = true;
         r.allow_once = false;
         r.show_source = false;
-        match app.store.raw(id) {
-            Some(raw) => {
-                let allow = app.store.is_remote_allowed(&s.from_addr);
-                app.reader.shown = Some(Shown::build(&app.store, id, raw, allow, app.settings.prefer_html && !app.reader.plain, &app.reader.passphrases));
+        app.reader.building = None;
+        match app.store.raw_path(id) {
+            Some(path) => {
+                let input = app.build_input(&s, RawSource::File(path));
+                app.reader.building = Some(Shown::spawn(input, &app.web.ctx));
             }
             None => match &app.engine {
                 Some(e) => {
@@ -268,15 +343,6 @@ impl Reader {
         }
     }
 
-    pub fn body_loaded(&mut self, store: &Store, id: i64) {
-        if let Some(raw) = store.raw(id) {
-            let allow = self.summary.as_ref().is_some_and(|s| store.is_remote_allowed(&s.from_addr));
-            self.shown = Some(Shown::build(store, id, raw, allow || self.allow_once, !self.plain, &self.passphrases));
-            self.fetching = false;
-            self.dirty = true;
-        }
-    }
-
     pub fn refresh_flags(&mut self, store: &Store) {
         if let Some(id) = self.focused {
             self.summary = store.summary(id);
@@ -288,15 +354,26 @@ impl Reader {
         }
     }
 
-    fn rebuild(&mut self, store: &Store) {
-        if let (Some(id), Some(old)) = (self.focused, self.shown.take()) {
-            let allow = self.allow_once || self.summary.as_ref().is_some_and(|s| store.is_remote_allowed(&s.from_addr));
-            self.shown = Some(Shown::build(store, id, old.raw, allow, !self.plain, &self.passphrases));
-            self.dirty = true;
-        }
-    }
-
     pub fn tick(&mut self, store: &Store, _settings: &Settings, ctx: &egui::Context) {
+        if let Some(b) = &self.building {
+            match b.rx.try_recv() {
+                Ok(shown) => {
+                    if self.focused == Some(b.id) {
+                        match shown {
+                            Some(sh) => self.shown = Some(sh),
+                            None => self.body_error = Some("The message could not be read.".into()),
+                        }
+                        self.dirty = true;
+                    }
+                    self.building = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.building = None;
+                    self.body_error = Some("The message could not be shown.".into());
+                }
+            }
+        }
         if let Some(t) = self.read_timer {
             if Instant::now() >= t {
                 self.read_timer = None;
@@ -318,11 +395,47 @@ impl Reader {
     }
 }
 
+impl App {
+    /// What a worker needs to prepare message `s` for the reader.
+    pub(crate) fn build_input(&self, s: &Summary, raw: RawSource) -> BuildInput {
+        BuildInput {
+            id: s.id,
+            raw,
+            dir: self.store.dir.clone(),
+            auth: self.account(s.account_id).map(AuthTrust::for_account).unwrap_or_default(),
+            remote_listed: self.store.is_remote_allowed(&s.from_addr),
+            allow_once: self.reader.allow_once,
+            prefer_html: self.settings.prefer_html && !self.reader.plain,
+            passphrases: self.reader.passphrases.clone(),
+        }
+    }
+
+    /// Prepares the focused message again (pictures allowed, plain text
+    /// chosen, passphrase entered). The old view stays until the new one is ready.
+    pub(crate) fn rebuild_reader(&mut self) {
+        let (Some(s), Some(sh)) = (self.reader.summary.clone(), self.reader.shown.as_ref()) else { return };
+        let input = self.build_input(&s, RawSource::Bytes(sh.raw.clone()));
+        self.reader.building = Some(Shown::spawn(input, &self.web.ctx));
+    }
+
+    /// The body arrived from the server for message `id`.
+    pub(crate) fn body_loaded(&mut self, id: i64) {
+        if self.reader.focused != Some(id) {
+            return;
+        }
+        let (Some(s), Some(path)) = (self.reader.summary.clone(), self.store.raw_path(id)) else { return };
+        self.reader.fetching = false;
+        let input = self.build_input(&s, RawSource::File(path));
+        self.reader.building = Some(Shown::spawn(input, &self.web.ctx));
+    }
+}
+
 fn trust_badge(ui: &mut Ui, p: &Palette, t: Trust) {
     let (icon, text, color, tip) = match t {
         Trust::Verified => (Icon::SHIELD_OK, "Verified sender", p.ok, "The sender's domain confirmed that it sent this message (DMARC/DKIM)."),
         Trust::Failed => (Icon::WARNING, "Failed sender check", p.danger, "The sender's domain says it did NOT send this message. It may be fake."),
         Trust::Unverified => (Icon::INFO, "Not verified", p.faint, "The sender's domain could not be confirmed. Most mail is fine; be careful with links and attachments."),
+        Trust::NotChecked => (Icon::INFO, "Not checked", p.faint, "Your mail server's sender checks were not found in this message, so MailForge does not say whether the sender is real. Only checks written by the account's own server count (Settings > Accounts > Server settings > Receiving server name)."),
         Trust::Unknown => return,
     };
     widgets::badge(ui, &format!("{}  {text}", icon.glyph()), color).on_hover_text(tip);
@@ -464,11 +577,12 @@ impl App {
                 ui.label(RichText::new(e).color(p.warn));
             });
         }
-        if self.reader.fetching {
+        if self.reader.fetching || (self.reader.building.is_some() && self.reader.shown.is_none()) {
+            let text = if self.reader.fetching { "Downloading the message…" } else { "Preparing the message…" };
             Frame::new().inner_margin(Margin::symmetric(20, 20)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Downloading the message…").color(p.muted));
+                    ui.label(RichText::new(text).color(p.muted));
                 });
             });
             return;
@@ -484,9 +598,8 @@ impl App {
             if self.reader.dirty {
                 self.reader.dirty = false;
                 let dark = ui.visuals().dark_mode;
-                let allow = self.reader.allow_once || self.store.is_remote_allowed(&summary.from_addr);
                 if let Some(s) = &self.reader.shown {
-                    let doc = s.document(dark, allow, self.reader.show_source);
+                    let doc = s.document(dark, self.reader.show_source);
                     self.web.load_reader(doc);
                     self.web.set_zoom(self.settings.zoom);
                 }
@@ -561,7 +674,7 @@ impl App {
                 let has_both = self.reader.shown.as_ref().is_some_and(|x| x.content.html.is_some() && x.content.text.is_some());
                 if has_both && ui.button(if self.reader.plain { "Show formatted version" } else { "Show plain-text version" }).clicked() {
                     self.reader.plain = !self.reader.plain;
-                    self.reader.rebuild(&self.store);
+                    self.rebuild_reader();
                     ui.close_menu();
                 }
                 ui.horizontal(|ui| {
@@ -639,7 +752,8 @@ impl App {
                 let domain = crate::util::domain_of(&f.email);
                 let to = sh.outer.to.iter().map(|m| m.display().to_string()).collect::<Vec<_>>().join(", ");
                 let cc = sh.outer.cc.iter().map(|m| m.display().to_string()).collect::<Vec<_>>().join(", ");
-                (f.name.clone(), f.email.clone(), to, cc, sh.outer.auth.trust(&domain))
+                let _ = domain;
+                (f.name.clone(), f.email.clone(), to, cc, sh.trust)
             }
             None => (s.from_name.clone(), s.from_addr.clone(), s.to_text.clone(), String::new(), Trust::Unknown),
         };
@@ -715,7 +829,8 @@ impl App {
         ui.add_space(6.0);
         let Some(sh) = &self.reader.shown else { return };
         let from = sh.outer.from.clone().unwrap_or_default();
-        let trust = sh.outer.auth.trust(&crate::util::domain_of(&from.email));
+        let trust = sh.trust;
+        let listed_but_unverified = sh.listed_but_unverified;
         let mismatched: Vec<(String, String)> = sh.prepared.as_ref().map(|p| p.links.iter().filter(|l| l.mismatch).map(|l| (l.text.clone(), l.href.clone())).collect()).unwrap_or_default();
         let name_is_other_address = crate::util::looks_like_email(from.name.trim()) && !from.name.trim().eq_ignore_ascii_case(&from.email);
         let remote_blocked = sh.prepared.as_ref().map(|p| p.remote_blocked).unwrap_or(0);
@@ -751,23 +866,28 @@ impl App {
             });
             if let Some(pw) = entered {
                 self.reader.passphrases.push(pw);
-                self.reader.rebuild(&self.store);
+                self.rebuild_reader();
             }
         }
         if remote_blocked > 0 && !self.reader.show_source {
             let mut once = false;
             let mut always = false;
-            let text = format!("{remote_blocked} picture{} from the internet {} blocked to protect your privacy.", if remote_blocked == 1 { "" } else { "s" }, if remote_blocked == 1 { "was" } else { "were" });
+            let mut text = format!("{remote_blocked} picture{} from the internet {} blocked to protect your privacy.", if remote_blocked == 1 { "" } else { "s" }, if remote_blocked == 1 { "was" } else { "were" });
+            if listed_but_unverified {
+                text.push_str(" You allow pictures from this sender, but this message could not be confirmed to come from them, so you are asked again.");
+            }
             Self::bar(ui, p.info, Icon::PICTURE, &text, |ui| {
                 once = ui.link("Show pictures").clicked();
-                always = ui.link(format!("Always show from {}", crate::util::ellipsize(&from.email, 40))).clicked();
+                if !listed_but_unverified {
+                    always = ui.link(format!("Always show from {}", crate::util::ellipsize(&from.email, 40))).on_hover_text("Only messages whose sender is confirmed by your mail server (DMARC/DKIM) load pictures by themselves.").clicked();
+                }
             });
             if always {
                 self.store.allow_remote(&from.email, true);
             }
             if once || always {
                 self.reader.allow_once = true;
-                self.reader.rebuild(&self.store);
+                self.rebuild_reader();
             }
         }
         if trackers > 0 && !self.reader.show_source {
@@ -960,12 +1080,20 @@ impl App {
             egui::ScrollArea::vertical().id_salt("body").auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if source {
-                    let mut text = String::from_utf8_lossy(&sh.raw).to_string();
+                    // Laying out megabytes of text every frame would stall the window.
+                    let cut = sh.raw.len() > NATIVE_MAX_SOURCE;
+                    let mut text = String::from_utf8_lossy(&sh.raw[..sh.raw.len().min(NATIVE_MAX_SOURCE)]).to_string();
+                    if cut {
+                        text.push_str("\n\n[… the rest is not shown here: use Save as .eml to see all of it]");
+                    }
                     ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(true));
                     return;
                 }
-                let blocks = sh.blocks.clone();
-                for b in &blocks {
+                let blocks = std::mem::take(&mut sh.blocks);
+                if blocks.len() > NATIVE_MAX_BLOCKS {
+                    ui.label(RichText::new("This message is very long; the simple viewer shows its beginning. Save it as .eml or open it in a browser to see all of it.").color(p.warn));
+                }
+                for b in blocks.iter().take(NATIVE_MAX_BLOCKS) {
                     let size = 14.5 * zoom;
                     if matches!(b.kind, BlockKind::Paragraph) && b.text().trim().is_empty() {
                         ui.add_space(6.0);
@@ -1049,6 +1177,7 @@ impl App {
                     });
                     ui.add_space(if matches!(b.kind, BlockKind::Item(_)) { 1.0 } else { 6.0 });
                 }
+                sh.blocks = blocks;
             });
         });
         if let Some(l) = clicked_link {
@@ -1078,8 +1207,92 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::signer_text;
+    use super::{signer_text, BuildInput, RawSource, Shown};
+    use crate::mime::{AuthTrust, Trust};
     use crate::pgp::Verification;
+    use std::time::{Duration, Instant};
+
+    fn trust() -> AuthTrust {
+        let mut a = crate::account::Account::default();
+        a.incoming.host = "imap.mail.example".into();
+        AuthTrust::for_account(&a)
+    }
+
+    fn input(raw: Vec<u8>, remote_listed: bool, allow_once: bool) -> BuildInput {
+        BuildInput { id: 1, raw: RawSource::Bytes(raw), dir: std::env::temp_dir(), auth: trust(), remote_listed, allow_once, prefer_html: true, passphrases: Vec::new() }
+    }
+
+    fn newsletter(headers: &str) -> Vec<u8> {
+        format!("{headers}From: Shop <news@shop.example>\r\nTo: me@mail.example\r\nSubject: Sale\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello</p><img src=\"https://cdn.shop.example/banner.png\" width=600 height=200>\r\n").into_bytes()
+    }
+
+    #[test]
+    fn listed_senders_get_pictures_only_when_verified() {
+        let verified = "Authentication-Results: mx1.mail.example; dkim=pass header.d=shop.example; spf=pass; dmarc=pass header.from=shop.example\r\nReceived: from out.shop.example by mx1.mail.example; Sat, 05 Dec 2026 10:00:00 +0000\r\n";
+        let sh = Shown::build(input(newsletter(verified), true, false)).unwrap();
+        assert_eq!(sh.trust, Trust::Verified);
+        assert!(sh.allow_remote);
+        assert_eq!(sh.prepared.as_ref().unwrap().remote_blocked, 0);
+        // Anyone can put the listed address into From: without the
+        // server's confirmation the pictures stay blocked and the user is asked.
+        let forged = "Received: from out.attacker.example by mx1.mail.example; Sat, 05 Dec 2026 10:00:00 +0000\r\nReceived: from pc by out.attacker.example; Sat, 05 Dec 2026 09:00:00 +0000\r\nAuthentication-Results: mx1.mail.example; dkim=pass header.d=shop.example; dmarc=pass\r\n";
+        for headers in [forged, "", "Received: from out.shop.example by mx1.mail.example; Sat, 05 Dec 2026 10:00:00 +0000\r\nAuthentication-Results: mx1.mail.example; dkim=none; spf=pass; dmarc=none\r\n"] {
+            let sh = Shown::build(input(newsletter(headers), true, false)).unwrap();
+            assert_ne!(sh.trust, Trust::Verified);
+            assert!(!sh.allow_remote, "{headers}");
+            assert!(sh.listed_but_unverified);
+            assert_eq!(sh.prepared.as_ref().unwrap().remote_blocked, 1);
+            assert!(!sh.document(false, false).allow_remote);
+        }
+        // "Show pictures" for this message still works.
+        let sh = Shown::build(input(newsletter(forged), true, true)).unwrap();
+        assert!(sh.allow_remote && sh.document(false, false).allow_remote);
+        // Not listed: blocked even when verified.
+        assert!(!Shown::build(input(newsletter(verified), false, false)).unwrap().allow_remote);
+    }
+
+    /// A formatted message of about `mb` megabytes: tables, links, styles, pictures.
+    fn big_html(mb: usize) -> Vec<u8> {
+        let mut body = String::from("<html><head><style>td{padding:4px} .x{color:#333}</style></head><body><table>");
+        let mut i = 0;
+        while body.len() < mb * 1024 * 1024 {
+            body.push_str(&format!("<tr><td class=\"x\"><a href=\"https://shop.example/item/{i}?utm_source=mail\">Item number {i}</a></td><td><img src=\"https://cdn.shop.example/{i}.png\" width=80 height=80></td><td style=\"font-weight:bold\">Price {i},00 &euro; <span>سڵاو {i}</span></td></tr>\n"));
+            i += 1;
+        }
+        body.push_str("</table></body></html>");
+        format!("From: Shop <news@shop.example>\r\nTo: me@mail.example\r\nSubject: Catalogue\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn a_huge_formatted_message_is_prepared_off_the_window_thread() {
+        let raw = big_html(8);
+        let ctx = eframe::egui::Context::default();
+        let started = Instant::now();
+        let building = Shown::spawn(input(raw, false, false), &ctx);
+        let handed_off = started.elapsed();
+        // What the window does each frame while it waits: try_recv only.
+        let mut longest_poll = Duration::ZERO;
+        let shown = loop {
+            let t = Instant::now();
+            let r = building.rx.try_recv();
+            longest_poll = longest_poll.max(t.elapsed());
+            match r {
+                Ok(s) => break s.unwrap(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let total = started.elapsed();
+        // Then, once, on the window thread: the document for the web view.
+        let t = Instant::now();
+        let doc = shown.document(false, false);
+        let document = t.elapsed();
+        println!("8 MB HTML: handed off in {handed_off:?}, prepared in {total:?} on the worker, longest frame poll {longest_poll:?}, document {document:?} ({} bytes)", doc.html.len());
+        assert!(handed_off < Duration::from_millis(50), "spawning took {handed_off:?}");
+        assert!(longest_poll < Duration::from_millis(5));
+        assert!(document < Duration::from_millis(250), "building the document took {document:?}");
+        assert!(shown.prepared.as_ref().unwrap().remote_blocked > 1000);
+    }
 
     #[test]
     fn signature_from_another_address_is_not_shown_as_good() {

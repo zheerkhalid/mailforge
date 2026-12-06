@@ -386,6 +386,15 @@ impl FakeServer {
         self.shared.changed(&mut st);
     }
 
+    /// Deletes a folder and its mail, as another program would.
+    pub fn remove_folder(&self, user: &str, name: &str) {
+        let mut st = self.shared.lock();
+        if let Some(u) = st.users.get_mut(user) {
+            u.mailboxes.retain(|m| m.name != name);
+        }
+        self.shared.changed(&mut st);
+    }
+
     /// Puts a message into a folder (creating the folder if needed) and wakes
     /// IDLE sessions. Returns the new UID, or 0 if the user does not exist.
     pub fn deliver(&self, user: &str, folder: &str, raw: &[u8], flags: &[&str]) -> u32 {

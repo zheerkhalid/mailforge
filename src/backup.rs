@@ -293,7 +293,10 @@ pub fn stage_restore(zip: &Path, data_dir: &Path) -> Result<BackupInfo, String> 
         let entry = archive
             .by_index_raw(i)
             .map_err(|e| format!("Could not read the backup: {e}"))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| format!("Could not read the backup: {e}"))?
+            .into_owned();
         if name == MANIFEST {
             continue;
         }
@@ -346,7 +349,7 @@ pub fn stage_restore(zip: &Path, data_dir: &Path) -> Result<BackupInfo, String> 
                     .map_err(|e| format!("Could not create {}: {e}", target.display()))?,
             );
             std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("Could not unpack {}: {e}", entry.name()))?;
+                .map_err(|e| format!("Could not unpack {}: {e}", entry.name().unwrap_or_default()))?;
             let f = out
                 .into_inner()
                 .map_err(|e| format!("Could not write {}: {}", target.display(), e.error()))?;

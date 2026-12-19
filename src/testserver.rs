@@ -1114,12 +1114,10 @@ fn split_multipart(raw: &[u8], s: usize, e: usize, boundary: &str) -> Vec<(usize
         }
         let cs = marks[k].1;
         let mut ce = marks.get(k + 1).map(|m| m.0).unwrap_or(e);
-        if marks.get(k + 1).is_some() {
-            if ce > cs && raw[ce - 1] == b'\n' {
+        if marks.get(k + 1).is_some() && ce > cs && raw[ce - 1] == b'\n' {
+            ce -= 1;
+            if ce > cs && raw[ce - 1] == b'\r' {
                 ce -= 1;
-                if ce > cs && raw[ce - 1] == b'\r' {
-                    ce -= 1;
-                }
             }
         }
         parts.push((cs, ce.max(cs)));
@@ -1194,10 +1192,8 @@ fn section_bytes(raw: &[u8], section: &str) -> Option<Vec<u8>> {
     }
     let (not, list) = if let Some(l) = spec.strip_prefix("HEADER.FIELDS.NOT") {
         (true, l)
-    } else if let Some(l) = spec.strip_prefix("HEADER.FIELDS") {
-        (false, l)
     } else {
-        return None;
+        (false, spec.strip_prefix("HEADER.FIELDS")?)
     };
     let names: Vec<String> = list
         .trim()
@@ -2206,7 +2202,7 @@ impl Imap {
                         None => return bad("Bad ENABLE argument"),
                     }
                 }
-                self.put(&format!("* ENABLED {}", en.join(" ")).trim_end().to_string());
+                self.put(format!("* ENABLED {}", en.join(" ")).trim_end());
                 Done::Ok("ENABLE completed".into())
             }
             "NAMESPACE" => {
@@ -3407,7 +3403,7 @@ impl Pop3 {
                     },
                     "PASS" => {
                         // The password may contain spaces.
-                        let pass = line.splitn(2, ' ').nth(1).unwrap_or("").to_string();
+                        let pass = line.split_once(' ').map(|x| x.1).unwrap_or("").to_string();
                         self.pass(&pass)
                     }
                     "QUIT" => {

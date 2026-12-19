@@ -182,7 +182,7 @@ fn local_name(raw: &[u8]) -> String {
 fn start_node(e: &quick_xml::events::BytesStart) -> Node {
     let mut n = Node { name: local_name(e.name().as_ref()), ..Default::default() };
     for a in e.attributes().flatten() {
-        let v = a.unescape_value().map(|v| v.into_owned()).unwrap_or_default();
+        let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.into_owned()).unwrap_or_default();
         n.attrs.push((local_name(a.key.as_ref()), v));
     }
     n
@@ -192,10 +192,26 @@ fn start_node(e: &quick_xml::events::BytesStart) -> Node {
 fn parse_tree(xml: &str) -> Option<Node> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut stack: Vec<Node> = vec![Node::default()];
+    let mut run = crate::xmltext::TextRun::default();
     loop {
-        match reader.read_event().ok()? {
+        let ev = reader.read_event().ok()?;
+        match &ev {
+            Event::Text(t) => {
+                run.push_text(t)?;
+                continue;
+            }
+            Event::GeneralRef(r) => {
+                run.push_ref(r)?;
+                continue;
+            }
+            _ => {
+                if let Some(s) = run.take() {
+                    stack.last_mut()?.text.push_str(&s);
+                }
+            }
+        }
+        match ev {
             Event::Start(e) => {
                 if stack.len() > 64 {
                     return None;
@@ -212,10 +228,6 @@ fn parse_tree(xml: &str) -> Option<Node> {
                 }
                 let n = stack.pop()?;
                 stack.last_mut()?.children.push(n);
-            }
-            Event::Text(t) => {
-                let s = t.unescape().ok()?;
-                stack.last_mut()?.text.push_str(&s);
             }
             Event::CData(c) => {
                 stack.last_mut()?.text.push_str(&String::from_utf8_lossy(&c.into_inner()));

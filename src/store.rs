@@ -186,10 +186,10 @@ pub struct Folder {
 impl Folder {
     /// The last path component, or the role's label for special folders.
     pub fn name(&self) -> String {
-        if self.role != Role::Other && self.path.matches(self.delim.as_str()).count() == 0 || self.path.eq_ignore_ascii_case("INBOX") {
-            if self.role == Role::Inbox {
-                return "Inbox".into();
-            }
+        if (self.role != Role::Other && self.path.matches(self.delim.as_str()).count() == 0 || self.path.eq_ignore_ascii_case("INBOX"))
+            && self.role == Role::Inbox
+        {
+            return "Inbox".into();
         }
         if self.delim.is_empty() {
             return self.path.clone();

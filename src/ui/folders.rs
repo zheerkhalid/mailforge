@@ -48,7 +48,7 @@ impl App {
         if super::bidi::needs_native(label) {
             super::bidi::paint(ui, text_rect, label, 14.0, font_bold, p.text, false);
         } else {
-            super::widgets::text_in(ui, text_rect, label, if font_bold { semibold(14.0) } else { regular(14.0) }, if active { p.text } else { p.text });
+            super::widgets::text_in(ui, text_rect, label, if font_bold { semibold(14.0) } else { regular(14.0) }, p.text);
         }
         if count > 0 {
             ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, count.to_string(), semibold(12.5), if active { p.accent } else { p.muted });

@@ -184,37 +184,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wide_round_trip() {
-        assert_eq!(from_wide(&wide("héllo")), "héllo");
-    }
-
-    #[test]
-    fn dpapi_round_trip() {
-        let secret = b"app-password-for-alice@example.test";
-        let sealed = protect(secret).expect("protect");
-        assert_ne!(&sealed[..], &secret[..]);
-        assert_eq!(unprotect(&sealed).expect("unprotect"), secret);
-        assert!(unprotect(b"not a dpapi blob").is_err());
-    }
-
-    #[test]
-    fn only_safe_links_open() {
-        assert!(open_url("file:///C:/Windows/system32/calc.exe").is_err());
-        assert!(open_url("javascript:alert(1)").is_err());
-    }
-
-    #[test]
-    fn offset_is_sane() {
-        let o = local_utc_offset();
-        assert!((-14 * 3600..=14 * 3600).contains(&o));
-    }
-}
-
 /// A plain Windows message box (for errors before the window exists).
 pub fn message_box(title: &str, text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -254,5 +223,36 @@ pub fn clipboard_text() -> Option<String> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_round_trip() {
+        assert_eq!(from_wide(&wide("héllo")), "héllo");
+    }
+
+    #[test]
+    fn dpapi_round_trip() {
+        let secret = b"app-password-for-alice@example.test";
+        let sealed = protect(secret).expect("protect");
+        assert_ne!(&sealed[..], &secret[..]);
+        assert_eq!(unprotect(&sealed).expect("unprotect"), secret);
+        assert!(unprotect(b"not a dpapi blob").is_err());
+    }
+
+    #[test]
+    fn only_safe_links_open() {
+        assert!(open_url("file:///C:/Windows/system32/calc.exe").is_err());
+        assert!(open_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn offset_is_sane() {
+        let o = local_utc_offset();
+        assert!((-14 * 3600..=14 * 3600).contains(&o));
     }
 }

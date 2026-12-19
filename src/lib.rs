@@ -2,6 +2,9 @@
 //!
 //! The logic lives in this library so that it can be tested; `main.rs` only
 //! parses the command line and opens the window.
+
+// Long argument lists and tuple rows are deliberate here (UI helpers, SQL rows).
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub mod account;
 pub mod actions;
 pub mod applock;
@@ -39,4 +42,5 @@ pub mod unsubscribe;
 pub mod util;
 pub mod vcard;
 pub mod webview;
+mod xmltext;
 pub mod ui;

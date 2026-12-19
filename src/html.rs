@@ -329,7 +329,7 @@ pub fn scrub_css(css: &str) -> String {
             let end = lower[i..].find(';').map(|e| i + e + 1).unwrap_or(css.len());
             i = end;
         } else if lower[i..].starts_with("expression(") || lower[i..].starts_with("behavior:") || lower[i..].starts_with("-moz-binding") {
-            out.push_str("x");
+            out.push('x');
             i += 1;
             // Skip to the end of the declaration.
             while i < css.len() && !matches!(css.as_bytes()[i], b';' | b'}') {

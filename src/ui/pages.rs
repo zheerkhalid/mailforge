@@ -1621,7 +1621,7 @@ impl App {
                                         crate::sync::confirm_sent(&self.store, o.id);
                                     }
                                     if matches!(o.status.as_str(), "failed" | "ask") && widgets::ghost_button(ui, if o.status == "ask" { "Send again" } else { "Try again" }).clicked() {
-                                        let _ = crate::sync::retry_send(&self.store, o.id);
+                                        crate::sync::retry_send(&self.store, o.id);
                                         if let Some(e) = &self.engine {
                                             e.poke_outbox();
                                         }

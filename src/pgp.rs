@@ -482,7 +482,7 @@ pub fn check_passphrase(armored_secret: &str, passphrase: &str) -> bool {
 /// Returns the first key whose user IDs contain `email` (case-insensitive).
 pub fn armored_public_for_email<'a>(keys: &'a [ParsedKey], email: &str) -> Option<&'a ParsedKey> {
     let e = email.trim().to_lowercase();
-    keys.iter().find(|k| k.info.emails.iter().any(|x| *x == e))
+    keys.iter().find(|k| k.info.emails.contains(&e))
 }
 
 // ---------------------------------------------------------------------------
@@ -939,10 +939,7 @@ fn body_start(raw: &[u8]) -> Option<usize> {
             return Some(i + 1);
         }
         // Skip to the next line.
-        match rest.iter().position(|&b| b == b'\n') {
-            Some(p) => i += p + 1,
-            None => return None,
-        }
+        i += rest.iter().position(|&b| b == b'\n')? + 1;
     }
     None
 }

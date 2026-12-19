@@ -203,9 +203,8 @@ pub fn keep_removed_folder(store: &Store, account: &Account, folder: &Folder) ->
         for f in [store.folder_by_path(local.id, REMOVED_FOLDER).map(|f| f.id)].into_iter().flatten() {
             let _ = store.update_folder_state(f, 1, 1, 0);
         }
-        let mut uid = store.max_uid(dest) + 1;
         store.conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-        for id in &ids {
+        for (uid, id) in (store.max_uid(dest) + 1..).zip(ids.iter()) {
             let r = store.conn.execute(
                 "UPDATE messages SET account_id=?1, folder_id=?2, uid=?3, hidden=0, modseq=0 WHERE id=?4",
                 rusqlite::params![local.id, dest, uid, id],
@@ -215,7 +214,6 @@ pub fn keep_removed_folder(store: &Store, account: &Account, folder: &Folder) ->
                 let _ = store.conn.execute_batch("ROLLBACK");
                 return Err(e.to_string());
             }
-            uid += 1;
         }
         store.conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
         kept = ids.len();
@@ -401,7 +399,7 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
             if let Some(cutoff) = cutoff {
                 fresh.retain(|f| f.internal_date.unwrap_or(i64::MAX) >= cutoff);
             }
-            fresh.sort_by(|a, b| b.uid.cmp(&a.uid));
+            fresh.sort_by_key(|a| std::cmp::Reverse(a.uid));
             // Newest first, in batches, so the newest mail shows quickly.
             let mut i = 0;
             while i < fresh.len() {
@@ -1704,7 +1702,7 @@ mod tests {
         srv.deliver(ALICE, "INBOX", &mail(1, "first"), &[]);
         let (tx, rx) = channel();
         let engine = Engine::new(&store.dir, Notifier::new(tx, Arc::new(|| {})));
-        engine.start(&[a.clone()]);
+        engine.start(std::slice::from_ref(&a));
         let wait_for = |pred: &dyn Fn(&Event) -> bool| {
             let started = Instant::now();
             while started.elapsed() < Duration::from_secs(20) {

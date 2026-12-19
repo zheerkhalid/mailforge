@@ -1220,7 +1220,7 @@ impl Client {
                     return Ok(IdleEnd::Stopped);
                 }
                 std::thread::sleep(Duration::from_millis(500));
-                if started.elapsed().as_secs() % 60 == 0 {
+                if started.elapsed().as_secs().is_multiple_of(60) {
                     self.noop()?;
                     if !self.pending.is_empty() {
                         return Ok(IdleEnd::Changed);

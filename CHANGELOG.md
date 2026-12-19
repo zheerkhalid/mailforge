@@ -3,6 +3,17 @@
 All notable changes to MailForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-19
+
+### Security
+
+- Updated dependencies: security fixes. The ZIP library behind *Back up* and *Restore* (zip 9), the SQLite build (rusqlite 0.44 with SQLite's latest fixes), the XML reader used for account discovery and CardDAV (quick-xml 0.41), the SMTP library (lettre 0.11.26) and JSON handling (serde_json 1.0.157) now carry their upstream security fixes.
+
+### Changed
+
+- The XML reader now hands over `&amp;` and other references separately; account discovery and CardDAV read them the same way as before (spaces around them are kept).
+- Building needs Rust 1.91 or newer.
+
 ## [1.0.2] - 2026-12-06
 
 Follow-up on the 1.0.1 review: the risks it left open.

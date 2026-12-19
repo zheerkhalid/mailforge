@@ -1,7 +1,8 @@
 [package]
 name = "mailforge"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
+rust-version = "1.91"
 description = "A private, local-first email client for Windows: IMAP, SMTP, OpenPGP and proper right-to-left text"
 authors = ["Zheer Khalid (https://zheer.dev)"]
 homepage = "https://zheer.dev"
@@ -27,7 +28,7 @@ serde_json = "1"
 rfd = { version = "0.15", default-features = false }
 
 # Storage: one SQLite database (WAL, FTS5) next to immutable .eml files.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Mail formats and protocols.
 mail-parser = "0.11"
@@ -35,7 +36,7 @@ mail-builder = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "hostname"] }
 native-tls = "0.2"
 ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
-quick-xml = "0.37"
+quick-xml = "0.41"
 
 # HTML: allow-list sanitiser and a DOM for the native renderer.
 ammonia = "4"
@@ -52,7 +53,7 @@ base64 = "0.22"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "std"] }
 getrandom = "0.2"
 
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 
 # WebView2 for message bodies and the formatted composer.

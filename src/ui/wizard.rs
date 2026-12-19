@@ -483,7 +483,6 @@ impl App {
                 self.page = Page::Settings;
                 self.settings_tab = super::app::SettingsTab::Data;
                 self.wizard = None;
-                return;
             }
         });
         if cancel {

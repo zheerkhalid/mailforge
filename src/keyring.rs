@@ -70,7 +70,7 @@ pub fn secret(store: &Store, fingerprint: &str) -> Option<String> {
 pub fn public_for(store: &Store, email: &str) -> Option<Key> {
     let e = email.trim().to_lowercase();
     let now = crate::util::now();
-    list(store).into_iter().find(|k| k.info.emails.iter().any(|x| *x == e) && k.info.expires.is_none_or(|x| x > now))
+    list(store).into_iter().find(|k| k.info.emails.contains(&e) && k.info.expires.is_none_or(|x| x > now))
 }
 
 /// The secret key for one of our addresses.

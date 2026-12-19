@@ -178,14 +178,33 @@ impl El {
 fn parse_xml(s: &str) -> Result<El, String> {
     let s = s.strip_prefix('\u{feff}').unwrap_or(s);
     let mut r = NsReader::from_str(s);
-    r.config_mut().trim_text(true);
     let mut stack: Vec<El> = vec![El::default()];
+    let mut run = crate::xmltext::TextRun::default();
     let ns_of = |res: &ResolveResult| match res {
         ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
         _ => String::new(),
     };
     loop {
-        match r.read_resolved_event() {
+        let ev = r.read_resolved_event();
+        match &ev {
+            Ok((_, Event::Text(t))) => {
+                // The reader works on a `&str`, so the text is always UTF-8.
+                let _ = run.push_text(t);
+                continue;
+            }
+            Ok((_, Event::GeneralRef(g))) => {
+                if run.push_ref(g).is_none() {
+                    run.push_unresolved(g);
+                }
+                continue;
+            }
+            _ => {
+                if let (Some(txt), Some(top)) = (run.take(), stack.last_mut()) {
+                    top.text.push_str(&txt);
+                }
+            }
+        }
+        match ev {
             Ok((res, Event::Start(e))) => {
                 let el = El {
                     ns: ns_of(&res),
@@ -211,15 +230,6 @@ fn parse_xml(s: &str) -> Result<El, String> {
                             top.children.push(done);
                         }
                     }
-                }
-            }
-            Ok((_, Event::Text(t))) => {
-                let txt = match t.unescape() {
-                    Ok(c) => c.into_owned(),
-                    Err(_) => String::from_utf8_lossy(t.as_ref()).into_owned(),
-                };
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&txt);
                 }
             }
             Ok((_, Event::CData(c))) => {

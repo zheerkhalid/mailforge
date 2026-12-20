@@ -1,0 +1,111 @@
+name: Release
+
+# Builds the release files on GitHub Actions, attests where they came from
+# (actions/attest-build-provenance) and publishes them on the GitHub release for
+# the tag, uploaded with this workflow's GITHUB_TOKEN (so the uploader is
+# github-actions[bot]). App stores such as Rustyard check both.
+#
+# Release: bump the version in Cargo.toml, add its section to CHANGELOG.md,
+# commit to main, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+# Re-run for an existing tag: Actions > Release > Run workflow, tag = vX.Y.Z.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release (vX.Y.Z); it must already exist"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # Name used in the release title: "<APP_NAME> <version>".
+  APP_NAME: MailForge
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write # create the release and upload its files
+      id-token: write # sign the attestation (Sigstore)
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Check that the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG does not match Cargo.toml version $version" }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ }
+          if ($iscc) { Write-Host "Inno Setup already installed: $($iscc[0])" }
+          else {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed" }
+          }
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build and package
+        id: package
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.package.outputs.assets }}
+
+      - name: Release notes from CHANGELOG.md
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          # The section for this version: "## [X.Y.Z] - date", "## X.Y.Z (date)" or "## X.Y.Z".
+          $text = (Get-Content CHANGELOG.md -Raw) -replace "`r`n", "`n"
+          $m = [regex]::Match($text, "(?ms)^## \[?$([regex]::Escape($env:VERSION))\]?(?![\w.-])[^\n]*\n(.*?)(?=^## |\z)")
+          if (-not $m.Success -or -not $m.Groups[1].Value.Trim()) { throw "No section for $env:VERSION in CHANGELOG.md" }
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\notes.md", $m.Groups[1].Value.Trim() + "`n")
+          Get-Content "$env:RUNNER_TEMP\notes.md"
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.package.outputs.version }}
+          ASSETS: ${{ steps.package.outputs.assets }}
+        run: |
+          $files = $env:ASSETS -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $notes = "$env:RUNNER_TEMP\notes.md"
+          $title = "$env:APP_NAME $env:VERSION"
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @files --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $env:TAG --title $title --notes-file $notes --draft=false --prerelease=false --latest --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG @files --title $title --notes-file $notes --verify-tag --latest --repo $env:GITHUB_REPOSITORY
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed" }

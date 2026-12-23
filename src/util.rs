@@ -120,6 +120,53 @@ pub fn long_date(ts: i64, offset: i64) -> String {
     )
 }
 
+/// Days from a weekday (0 = Thursday, see [`WEEKDAYS`]) to the next `target`
+/// day; a week from today when it is that day already.
+pub fn days_until(weekday: usize, target: usize) -> i64 {
+    match (target as i64 - weekday as i64).rem_euclid(7) {
+        0 => 7,
+        n => n,
+    }
+}
+
+/// Reads a date and time the user typed: "2026-12-24 18:30", "24.12.2026
+/// 18:30", "24/12/2026" (08:00 then) or just "18:30" (the next time the clock
+/// shows it). Returns local wall-clock seconds; `now` is local as well.
+pub fn parse_when(text: &str, now: i64) -> Option<i64> {
+    let text: String = text.chars().map(|c| if c == 'T' { ' ' } else { c }).collect();
+    let (mut date, mut time) = (None, None);
+    for w in crate::search::normalize(&text).split([' ', ',']).filter(|w| !w.is_empty()) {
+        if let Some((h, m)) = w.split_once(':') {
+            let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+            if time.is_some() || !(0..24).contains(&h) || !(0..60).contains(&m) {
+                return None;
+            }
+            time = Some(h * 3600 + m * 60);
+            continue;
+        }
+        let parts: Vec<u32> = w.split(['-', '.', '/']).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        let &[a, b, c] = parts.as_slice() else { return None };
+        let (y, mo, d) = if a > 31 { (a, b, c) } else { (c, b, a) };
+        if date.is_some() || !(1970..=2200).contains(&y) || !(1..=12).contains(&mo) || d == 0 {
+            return None;
+        }
+        let days = days_from_civil(y as i64, mo, d);
+        // 31 February would silently become March.
+        if civil_from_days(days) != (y as i64, mo, d) {
+            return None;
+        }
+        date = Some(days * 86_400);
+    }
+    match (date, time) {
+        (Some(d), t) => Some(d + t.unwrap_or(8 * 3600)),
+        (None, Some(t)) => {
+            let at = now - now.rem_euclid(86_400) + t;
+            Some(if at > now { at } else { at + 86_400 })
+        }
+        (None, None) => None,
+    }
+}
+
 /// RFC 5322 date: "Mon, 03 Nov 2026 14:05:00 +0100".
 pub fn rfc2822(ts: i64, offset: i64) -> String {
     let c = civil(ts, offset);
@@ -386,5 +433,30 @@ mod tests {
         assert!(starts_rtl("  سڵاو hello"));
         assert!(!starts_rtl("hello سڵاو"));
         assert_eq!(random_hex(8).len(), 16);
+    }
+
+    #[test]
+    fn next_weekday() {
+        // Weekdays count from Thursday: Monday is 4, Saturday 2.
+        assert_eq!(days_until(4, 4), 7, "on a Monday, next Monday is a week away");
+        assert_eq!(days_until(3, 4), 1);
+        assert_eq!(days_until(5, 4), 6);
+        assert_eq!(days_until(0, 2), 2);
+        assert_eq!(days_until(2, 2), 7);
+    }
+
+    #[test]
+    fn typed_dates_and_times() {
+        let now = timestamp(2026, 12, 23, 17, 0, 0);
+        let at = |y, m, d, h, mi| Some(timestamp(y, m, d, h, mi, 0));
+        assert_eq!(parse_when("2026-12-24 18:30", now), at(2026, 12, 24, 18, 30));
+        assert_eq!(parse_when("2026-12-24T18:30", now), at(2026, 12, 24, 18, 30));
+        assert_eq!(parse_when(" 24.12.2026  18:30 ", now), at(2026, 12, 24, 18, 30));
+        assert_eq!(parse_when("24/12/2026", now), at(2026, 12, 24, 8, 0));
+        assert_eq!(parse_when("18:30", now), at(2026, 12, 23, 18, 30));
+        assert_eq!(parse_when("08:00", now), at(2026, 12, 24, 8, 0), "already past today");
+        for bad in ["", "tomorrow", "2026-02-31 10:00", "2026-13-01", "25:00", "10:60", "2026-12-24 18:30 19:30", "1-2", "-1:30"] {
+            assert_eq!(parse_when(bad, now), None, "{bad}");
+        }
     }
 }

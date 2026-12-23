@@ -103,6 +103,9 @@ pub enum WebEvent {
     Blocked(String),
     /// Something went wrong; a plain-English description.
     Failed(String),
+    /// The browser process ended: this view shows nothing any more and must
+    /// be created again.
+    Crashed,
 }
 
 /// A document to show, with the resources it refers to.
@@ -242,6 +245,11 @@ fn pump_until<T>(rx: &mpsc::Receiver<T>, timeout: Duration, what: &str) -> Resul
             MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
+}
+
+/// Makes the next view start a new browser process (the old one ended).
+pub fn forget_environment() {
+    ENVIRONMENT.with(|e| *e.borrow_mut() = None);
 }
 
 fn environment(user_data_dir: &Path) -> Result<ICoreWebView2Environment, String> {
@@ -686,8 +694,17 @@ impl WebView {
         unsafe { wv.add_PermissionRequested(&h, &mut token)? };
 
         let sh = self.shared.clone();
-        let h = ProcessFailedEventHandler::create(Box::new(move |_, _| {
-            sh.emit(WebEvent::Failed("The web view's browser process stopped; reopen the message.".into()));
+        let h = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+            if let Some(args) = args {
+                // SAFETY: `args` is valid for the duration of this callback.
+                let _ = unsafe { args.ProcessFailedKind(&mut kind) };
+            }
+            // Helper processes (graphics, sound…) are restarted by the
+            // runtime itself.
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                sh.emit(WebEvent::Crashed);
+            }
             Ok(())
         }));
         // SAFETY: as above.
@@ -1077,7 +1094,7 @@ fn escape_html(s: &str) -> String {
 /// The page exposes `lf.cmd(name, value)`, `lf.setDir('rtl'|'ltr')`,
 /// `lf.insertHtml(html)`, `lf.insertText(text)`, `lf.setHtml(html)`, `lf.get()`
 /// (returns `{html, text}`) and `lf.focus()`, and posts
-/// `{"type":"change","html":..,"text":..}` 400 ms after the last edit.
+/// `{"type":"change","html":..,"text":..}` 150 ms after the last edit.
 pub fn editor_html(initial_body_html: &str, rtl: bool, plain_text: bool, dark: bool) -> String {
     let (bg, fg, link, quote) = if dark {
         ("#1e1f22", "#e6e6e6", "#7ab7ff", "#5a5d63")
@@ -1115,7 +1132,7 @@ var plain=ed.tagName==='TEXTAREA';
 function post(m){try{window.chrome.webview.postMessage(m);}catch(e){}}
 function get(){return plain?{html:'',text:ed.value}:{html:ed.innerHTML,text:ed.innerText};}
 var timer=null;
-function changed(){if(timer)clearTimeout(timer);timer=setTimeout(function(){timer=null;var g=get();post({type:'change',html:g.html,text:g.text});},400);}
+function changed(){if(timer)clearTimeout(timer);timer=setTimeout(function(){timer=null;var g=get();post({type:'change',html:g.html,text:g.text});},150);}
 ed.addEventListener('input',changed);
 var BAD={SCRIPT:1,IFRAME:1,FRAME:1,FRAMESET:1,OBJECT:1,EMBED:1,APPLET:1,STYLE:1,LINK:1,META:1,BASE:1,FORM:1,TEMPLATE:1,NOSCRIPT:1};
 var URLATTR={href:1,src:1,'xlink:href':1,action:1,formaction:1,srcset:1,background:1};

@@ -3,6 +3,56 @@
 All notable changes to MailForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-23
+
+A full review of the program: lost text, mail that stayed on the server, and things that did nothing.
+
+### Added
+
+- **Send later and snooze at any date and time.** Type `2026-12-31 08:00`, `31.12.2026 8:00` or just `18:30` next to the ready-made choices.
+- **The signature follows the address in *From*.** Choosing another sender swaps the signature; one you changed by hand is left alone.
+- **The window opens where you left it**, with the same size, and on a screen that is really there.
+
+### Security
+
+- Updated dependencies: security fixes. OpenPGP (rPGP 0.23) brings RSA and elliptic-curve code that no longer gives away parts of a key through timing, and the HTML sanitiser (ammonia 4.2.7) closes a hole with links in formulas. Existing keys and encrypted mail open as before.
+- Encrypted messages in the outdated form that does not show whether they were changed on the way are refused, with an explanation.
+
+### Fixed: mail and text that could be lost
+
+- Starting a reply, a new message or a draft while another message was being written threw the open one away. It is saved to Drafts first now, and stays open if it cannot be saved.
+- The last words typed just before closing the editor were missing from the draft, and a draft that could not be saved was still reported as saved.
+- A copy of a sent message that the server refused to store was dropped. It now goes to *Local folders → Sent, not saved on the server*, and MailForge says so. A missing Sent folder is created.
+- POP3 with "remove from the server": messages are on the disk for certain before the server is told to delete them, and a delete the server never confirmed is repeated.
+- Changes still waiting to be sent could reach other messages after the server renumbered a folder. They are dropped now, and the messages are shown again.
+- Archiving or deleting a conversation in one folder also took its messages in Archive or other folders along.
+- Damaged settings were silently replaced by the defaults, which also opened the password lock. The damaged file is kept as `settings.damaged.json` and the lock stays.
+- Exporting a folder writes the file completely before it appears under its name, and says how many messages were left out because they are not downloaded.
+
+### Fixed: mail that did not arrive
+
+- A first download that was interrupted never fetched the older messages. It goes on where it stopped, also when you raise the number of days to keep.
+- One folder or one message the server refused stopped the whole account.
+- **Hidden in the tray, nothing happened:** no notifications for new mail, no snoozed mail coming back, and *Exit* and *Check mail* in the tray menu waited until the window was shown.
+- New mail that arrived just before a connection broke skipped the rules and the junk filter.
+- Outgoing mail is tried again for about two days when the server cannot be reached; the first delay is reported. A temporary sign-in failure is no longer taken for a wrong password.
+- MailForge could stop working right after the computer started.
+
+### Fixed: other
+
+- Rules: actions of later rules that also match are carried out as well, moving comes last, and rules work on mail of which only the headers were downloaded.
+- Enter unlocks the password lock and confirms the small dialogs. Notifications show no sender and subject while MailForge is locked.
+- Lists: the button for more messages was out of sight (older messages now load when you scroll to the end), and moving with the arrow keys keeps the row in view.
+- Dates in the other half of the year were an hour off. "Monday morning" chosen on a Monday meant Tuesday. A scheduled message carries the date it is sent.
+- When the web viewer stops, the message or the editor opens again instead of staying empty.
+- A signature by `notbob@…` no longer counts for `bob@…`. The CardDAV password is not sent on when the server redirects to another site. Hidden recipients (Bcc) are kept in the draft on the server.
+- Tags with a Kurdish or Arabic name can be created. Searches such as `from:Émile` ignore case in every script.
+- File names and versions in a link (`report.pdf`) no longer cause a warning about a false address; pictures with `border-width:0` are no longer taken for trackers.
+- Importing another mail program's profile reads its Maildir folders too, keeps accounts apart and goes on after a folder that cannot be read.
+- OpenPGP: a public key that other people have signed can be imported, and mail that GnuPG encrypted in its own newer format can be read.
+- Calendar and contact files with unusual values no longer close MailForge.
+- Folders can no longer be renamed onto one another. Errors when opening files and links are shown. Unsubscribing no longer blocks the window. Copies of opened attachments are cleaned up after a day.
+
 ## [1.0.3] - 2026-12-19
 
 ### Security

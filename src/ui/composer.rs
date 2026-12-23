@@ -33,14 +33,24 @@ pub(crate) struct Composer {
     redirect_of: Option<i64>,
     pub error: Option<String>,
     pgp_pass: String,
-    /// Waiting for the editor's final text before sending.
-    send_pending: Option<u64>,
+    /// Waiting for the editor's final text before sending or closing.
+    pending: Option<Pending>,
     /// The user confirmed the send checks.
     checks_ok: bool,
     focus_to: bool,
     pub save_as_template: bool,
     template_name: String,
 }
+
+/// What happens once the editor has handed over its final text.
+struct Pending {
+    id: u64,
+    close: bool,
+    since: Instant,
+}
+
+/// How long the editor may take to answer.
+const EDITOR_PATIENCE: Duration = Duration::from_secs(4);
 
 fn identities(app: &App) -> Vec<(i64, usize, String)> {
     let mut v = Vec::new();
@@ -71,7 +81,7 @@ impl Composer {
             redirect_of: None,
             error: None,
             pgp_pass: String::new(),
-            send_pending: None,
+            pending: None,
             checks_ok: false,
             focus_to: true,
             save_as_template: false,
@@ -112,7 +122,7 @@ impl Composer {
             app.error("Wait until the message is downloaded, then reply.");
             return None;
         };
-        let offset = crate::sys::local_utc_offset();
+        let offset = crate::sys::utc_offset_at(p.date);
         let mut d = crate::compose::reply(&a, &p, id, all, offset);
         if app.settings.compose_rich {
             d.html = Some(quoted_html(&a, d.identity, &p, offset));
@@ -129,7 +139,7 @@ impl Composer {
         };
         let dir = crate::sync::drafts_dir(&app.store);
         let _ = std::fs::create_dir_all(&dir);
-        let d = crate::compose::forward(&a, &p, &raw, id, &dir, crate::sys::local_utc_offset());
+        let d = crate::compose::forward(&a, &p, &raw, id, &dir, crate::sys::utc_offset_at(p.date));
         Some(Composer::base(app, d, 0))
     }
 
@@ -148,19 +158,81 @@ impl Composer {
         Some(c)
     }
 
-    pub fn save_now(&mut self, store: &crate::store::Store) {
+    pub fn save_now(&mut self, store: &crate::store::Store) -> Result<(), String> {
         if self.redirect_of.is_some() || !self.dirty {
-            return;
+            return Ok(());
         }
-        if let Ok(id) = crate::sync::save_draft(store, self.draft_id, &self.draft) {
-            self.draft_id = id;
-            self.dirty = false;
+        self.draft_id = crate::sync::save_draft(store, self.draft_id, &self.draft)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Saves and shows what went wrong, if anything. True when it is saved.
+    fn save_or_tell(&mut self, store: &crate::store::Store) -> bool {
+        match self.save_now(store) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error = Some(format!("The draft could not be saved: {e}"));
+                self.last_edit = Instant::now();
+                false
+            }
         }
     }
 
     fn touch(&mut self) {
         self.dirty = true;
         self.last_edit = Instant::now();
+    }
+}
+
+/// The signature as the formatted editor holds it.
+fn signature_html(sig: &str) -> String {
+    let sig = sig.trim();
+    if sig.is_empty() {
+        String::new()
+    } else {
+        format!("<div>-- </div>{}", text_to_rich(sig))
+    }
+}
+
+/// Puts the signature of another sender in the place of the current one.
+/// Nothing happens when the user changed the signature in the text.
+fn swap_signature(draft: &mut Draft, old: &str, new: &str) {
+    let (old, new) = (old.trim(), new.trim());
+    if old == new {
+        return;
+    }
+    let block = |s: &str| format!("-- \n{s}");
+    if !old.is_empty() {
+        if let Some(i) = draft.text.find(&block(old)) {
+            let with = if new.is_empty() { String::new() } else { block(new) };
+            draft.text.replace_range(i..i + block(old).len(), &with);
+        }
+    } else if !new.is_empty() {
+        // Above the quoted text of a reply, else at the end.
+        match draft.text.find("\n\nOn ").filter(|_| matches!(draft.kind, Kind::Reply | Kind::ReplyAll)) {
+            Some(i) => draft.text.insert_str(i, &format!("\n\n{}", block(new))),
+            None => draft.text.push_str(&format!("\n\n{}", block(new))),
+        }
+    }
+    let Some(html) = &mut draft.html else { return };
+    let new_html = signature_html(new);
+    if old.is_empty() {
+        match html.find("<blockquote").and_then(|q| html[..q].rfind("<div>")).filter(|_| matches!(draft.kind, Kind::Reply | Kind::ReplyAll)) {
+            Some(i) => html.insert_str(i, &format!("{new_html}<div><br></div>")),
+            None => html.push_str(&format!("<div><br></div>{new_html}")),
+        }
+        return;
+    }
+    // The editor writes quotes without escaping them, and may turn the space
+    // after the dashes into a no-break space.
+    let old_html = signature_html(old);
+    let as_editor = old_html.replace("&quot;", "\"").replace("&#39;", "'");
+    for h in [old_html, as_editor.replace("<div>-- </div>", "<div>--&nbsp;</div>"), as_editor] {
+        if let Some(i) = html.find(&h) {
+            html.replace_range(i..i + h.len(), &new_html);
+            return;
+        }
     }
 }
 
@@ -174,8 +246,7 @@ fn text_to_rich(text: &str) -> String {
 
 /// The formatted reply body: room to type, the signature, then the quote.
 fn quoted_html(a: &crate::account::Account, identity: usize, p: &crate::mime::Parsed, offset: i64) -> String {
-    let sig = a.identities.get(identity).map(|i| i.signature.trim().to_string()).unwrap_or_default();
-    let sig_html = if sig.is_empty() { String::new() } else { format!("<div>-- </div>{}", text_to_rich(&sig)) };
+    let sig_html = signature_html(a.identities.get(identity).map(|i| i.signature.as_str()).unwrap_or_default());
     let who = p.from.as_ref().map(|f| f.full()).unwrap_or_else(|| "someone".into());
     let attribution = crate::util::html_escape(&format!("On {}, {who} wrote:", crate::util::long_date(p.date, offset)));
     let original = match &p.html {
@@ -215,8 +286,7 @@ impl App {
                 }
             }
             WebEvent::ScriptResult(id, json) => {
-                if c.send_pending == Some(id) {
-                    c.send_pending = None;
+                if let Some(p) = c.pending.take_if(|p| p.id == id) {
                     // The result is a JSON string holding {html, text}.
                     let inner: String = serde_json::from_str(&json).unwrap_or_default();
                     let v: serde_json::Value = serde_json::from_str(&inner).unwrap_or_default();
@@ -228,20 +298,32 @@ impl App {
                     if let Some(t) = v["text"].as_str() {
                         c.draft.text = t.replace("\r\n", "\n");
                     }
-                    self.send_now();
+                    if p.close {
+                        self.close_composer(false);
+                    } else {
+                        self.send_now();
+                    }
                 }
             }
             WebEvent::Key { vk, ctrl, .. } => match (vk, ctrl) {
                 (0x0D, true) => self.request_send(),
                 (0x53, true) => {
                     c.dirty = true;
-                    c.save_now(&self.store);
-                    self.toast("Draft saved");
+                    if c.save_or_tell(&self.store) {
+                        self.toast("Draft saved");
+                    }
                 }
                 _ => {}
             },
             WebEvent::LinkClicked(_) | WebEvent::Blocked(_) => {}
             WebEvent::Failed(e) => c.error = Some(e),
+            WebEvent::Crashed => {
+                // Started again with what the editor last reported.
+                c.pending = None;
+                c.reload_editor = true;
+                c.error = Some("The editor stopped and was started again. Check the end of your text.".into());
+                self.web.crashed(true);
+            }
             _ => {}
         }
     }
@@ -255,7 +337,11 @@ impl App {
                 self.toast("Draft discarded");
             } else if c.redirect_of.is_none() && (c.dirty || c.draft_id > 0) {
                 c.dirty = true;
-                c.save_now(&self.store);
+                if !c.save_or_tell(&self.store) {
+                    // Stays open: closing it would lose the text.
+                    self.composer = Some(c);
+                    return;
+                }
                 self.toast("Saved to Drafts");
             }
         }
@@ -269,16 +355,32 @@ impl App {
 
     /// Asks the editor for its final content, then sends.
     pub(crate) fn request_send(&mut self) {
-        let Some(c) = &mut self.composer else { return };
-        if let Some(v) = &self.web.editor.view {
-            if c.redirect_of.is_none() && self.web.editor.ready {
-                let id = crate::util::now_ms() as u64;
-                c.send_pending = Some(id);
-                v.eval("JSON.stringify(lf.get())", id);
-                return;
-            }
+        if !self.ask_editor(false) {
+            self.send_now();
         }
-        self.send_now();
+    }
+
+    /// Asks the editor for its final content, then saves and closes.
+    fn request_close(&mut self) {
+        if !self.ask_editor(true) {
+            self.close_composer(false);
+        }
+    }
+
+    /// The editor reports changes a moment after they are typed: before
+    /// sending or closing, the text is read once more. False: no editor.
+    fn ask_editor(&mut self, close: bool) -> bool {
+        let Some(c) = &mut self.composer else { return false };
+        let Some(v) = &self.web.editor.view else { return false };
+        if c.redirect_of.is_some() || !self.web.editor.ready {
+            return false;
+        }
+        if c.pending.is_none() {
+            let id = crate::util::now_ms() as u64;
+            c.pending = Some(Pending { id, close, since: Instant::now() });
+            v.eval("JSON.stringify(lf.get())", id);
+        }
+        true
     }
 
     fn send_now(&mut self) {
@@ -379,7 +481,8 @@ impl App {
             None
         };
         let draft = if c.rich { c.draft.clone() } else { Draft { html: None, ..c.draft.clone() } };
-        let built = match crate::compose::build(&draft, &account, now, pgp) {
+        // A message sent later carries the date it is sent.
+        let built = match crate::compose::build(&draft, &account, c.send_at.unwrap_or(now).max(now), pgp) {
             Ok(b) => b,
             Err(e) => {
                 c.error = Some(e);
@@ -388,7 +491,7 @@ impl App {
         };
         // Keep the draft so "Undo" can bring it back.
         c.dirty = true;
-        c.save_now(&self.store);
+        c.save_or_tell(&self.store);
         let draft_id = c.draft_id;
         let send_at = c.send_at.unwrap_or(now + self.settings.undo_send_seconds as i64);
         let kind = format!("{:?}", c.draft.kind);
@@ -402,7 +505,7 @@ impl App {
                     v.focus_parent();
                 }
                 if later {
-                    self.toast_undo(format!("Will be sent {}", crate::util::long_date(send_at, crate::sys::local_utc_offset())), Undo::Send(ob));
+                    self.toast_undo(format!("Will be sent {}", crate::util::long_date(send_at, crate::sys::utc_offset_at(send_at))), Undo::Send(ob));
                 } else {
                     self.after_queue(ob, &subject);
                 }
@@ -504,7 +607,16 @@ impl App {
         // Autosave a couple of seconds after the last change.
         if let Some(c) = &mut self.composer {
             if c.dirty && c.last_edit.elapsed() > Duration::from_secs(3) && c.redirect_of.is_none() {
-                c.save_now(&self.store);
+                c.save_or_tell(&self.store);
+            }
+            if let Some(p) = c.pending.take_if(|p| p.since.elapsed() > EDITOR_PATIENCE) {
+                if p.close {
+                    self.close_composer(false);
+                    return;
+                }
+                c.error = Some("The editor did not answer, so nothing was sent. Try again.".into());
+            } else if c.pending.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
             }
         }
         // Files dropped on the window are attached.
@@ -551,6 +663,14 @@ impl App {
                 let combo = egui::ComboBox::from_id_salt("from").selected_text(current).width(ui.available_width().min(520.0)).show_ui(ui, |ui| {
                     for (a, i, label) in &ids {
                         if ui.selectable_label(*a == c.draft.account_id && *i == c.draft.identity, label).clicked() {
+                            let sig = |a: i64, i: usize| self.accounts.iter().find(|x| x.id == a).and_then(|x| x.identities.get(i)).map(|x| x.signature.clone()).unwrap_or_default();
+                            if c.redirect_of.is_none() {
+                                let html = c.draft.html.clone();
+                                let text = c.draft.text.clone();
+                                let old = sig(c.draft.account_id, c.draft.identity);
+                                swap_signature(&mut c.draft, &old, &sig(*a, *i));
+                                c.reload_editor |= html != c.draft.html || text != c.draft.text;
+                            }
                             c.draft.account_id = *a;
                             c.draft.identity = *i;
                             c.dirty = true;
@@ -740,7 +860,7 @@ impl App {
                 ui.allocate_rect(editor_rect, egui::Sense::hover());
             }
         }
-        let Some((scheduled, pending)) = self.composer.as_ref().map(|c| (c.send_at.is_some(), c.send_pending.is_some())) else { return };
+        let Some((scheduled, pending)) = self.composer.as_ref().map(|c| (c.send_at.is_some(), c.pending.is_some())) else { return };
         egui::Frame::new().inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let label = if scheduled { Icon::CLOCK_SEND.with("Schedule") } else { Icon::SEND.with("Send") };
@@ -751,19 +871,23 @@ impl App {
                     self.overlay = true;
                     let off = crate::sys::local_utc_offset();
                     let now = crate::util::now();
-                    let today = (now + off) - (now + off).rem_euclid(86400) - off;
-                    let choices: [(&str, i64); 4] = [("In 1 hour", now + 3600), ("This evening, 18:00", today + 18 * 3600), ("Tomorrow morning, 08:00", today + 86400 + 8 * 3600), ("Monday morning, 08:00", {
-                        let wd = crate::util::civil(now, off).weekday; // 0 = Thursday
-                        let days_to_monday = ((4 + 7 - wd as i64) % 7).max(1);
-                        today + days_to_monday * 86400 + 8 * 3600
+                    let today = (now + off) - (now + off).rem_euclid(86400);
+                    let at = |wall: i64| crate::sys::local_to_utc(today + wall);
+                    let choices: [(&str, i64); 4] = [("In 1 hour", now + 3600), ("This evening, 18:00", at(18 * 3600)), ("Tomorrow morning, 08:00", at(86400 + 8 * 3600)), ("Monday morning, 08:00", {
+                        at(crate::util::days_until(crate::util::civil(now, off).weekday, MONDAY) * 86400 + 8 * 3600)
                     })];
                     for (label, t) in choices {
-                        if t > now + 60 && ui.button(format!("{label}  ({})", crate::util::short_date(t, now, off))).clicked() {
+                        if t > now + 60 && ui.button(format!("{label}  ({})", crate::util::short_date(t, now, crate::sys::utc_offset_at(t)))).clicked() {
                             if let Some(c) = &mut self.composer {
                                 c.send_at = Some(t);
                             }
                             ui.close_menu();
                         }
+                    }
+                    if ui.button("Choose a date and time…").clicked() {
+                        self.pages.when = default_when(now);
+                        self.modal = Some(Modal::SendAt);
+                        ui.close_menu();
                     }
                     if let Some(c) = &mut self.composer {
                         if c.send_at.is_some() && ui.button("Send now instead").clicked() {
@@ -775,7 +899,7 @@ impl App {
                 let _ = later;
                 if let Some(c) = &self.composer {
                     if let Some(t) = c.send_at {
-                        ui.label(RichText::new(format!("Sends {}", crate::util::long_date(t, crate::sys::local_utc_offset()))).color(p.accent));
+                        ui.label(RichText::new(format!("Sends {}", crate::util::long_date(t, crate::sys::utc_offset_at(t)))).color(p.accent));
                     }
                 }
             });
@@ -786,9 +910,10 @@ impl App {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
             if let Some(c) = &mut self.composer {
                 c.dirty = true;
-                c.save_now(&self.store);
+                if c.save_or_tell(&self.store) {
+                    self.toast("Draft saved");
+                }
             }
-            self.toast("Draft saved");
         }
         if ui.input(|i| i.key_pressed(Key::Escape)) && !self.overlay {
             close = Some(false);
@@ -814,8 +939,10 @@ impl App {
         if send {
             self.request_send();
         }
-        if let Some(discard) = close {
-            self.close_composer(discard);
+        match close {
+            Some(true) => self.close_composer(true),
+            Some(false) => self.request_close(),
+            None => {}
         }
     }
 
@@ -846,6 +973,22 @@ impl App {
     }
 }
 
+/// Monday and Saturday, counted from Thursday (see `util::WEEKDAYS`).
+pub(crate) const MONDAY: usize = 4;
+pub(crate) const SATURDAY: usize = 2;
+
+/// The time the "choose" fields start with: tomorrow morning.
+pub(crate) fn default_when(now: i64) -> String {
+    let c = crate::util::civil(now + 86400, crate::sys::utc_offset_at(now + 86400));
+    format!("{}-{:02}-{:02} 08:00", c.year, c.month, c.day)
+}
+
+/// What the user typed as a UTC time, if it is a time still to come.
+pub(crate) fn typed_when(text: &str, now: i64) -> Option<i64> {
+    let wall = crate::util::parse_when(text, now + crate::sys::utc_offset_at(now))?;
+    Some(crate::sys::local_to_utc(wall)).filter(|t| *t > now)
+}
+
 /// Replaces the word being typed with the chosen address.
 fn replace_last_token(text: &mut String, name: &str, email: &str) {
     let cut = text.rfind([',', ';']).map(|i| i + 1).unwrap_or(0);
@@ -874,5 +1017,46 @@ mod tests {
     #[test]
     fn rich_text() {
         assert_eq!(text_to_rich("a\n\nb<"), "<div>a</div><div><br></div><div>b&lt;</div>");
+    }
+
+    #[test]
+    fn the_signature_follows_the_sender() {
+        let (old, new) = ("Alice\nWork & \"Co\"", "Alice at home");
+        let draft = || Draft {
+            text: format!("Hi\n\n-- \n{old}\n\nOn Monday Bob wrote:\n> x"),
+            html: Some(format!("<div>Hi</div>{}<div><br></div><blockquote>x</blockquote>", signature_html(old))),
+            kind: Kind::Reply,
+            ..Default::default()
+        };
+        let mut d = draft();
+        swap_signature(&mut d, old, new);
+        assert_eq!(d.text, "Hi\n\n-- \nAlice at home\n\nOn Monday Bob wrote:\n> x");
+        assert_eq!(d.html.as_deref(), Some("<div>Hi</div><div>-- </div><div>Alice at home</div><div><br></div><blockquote>x</blockquote>"));
+        // And back again.
+        swap_signature(&mut d, new, old);
+        assert_eq!((d.text, d.html), (draft().text, draft().html));
+        // As the editor gives it back.
+        let mut d = draft();
+        d.html = d.html.map(|h| h.replace("&quot;", "\"").replace("-- <", "--&nbsp;<"));
+        swap_signature(&mut d, old, "");
+        assert_eq!(d.html.as_deref(), Some("<div>Hi</div><div><br></div><blockquote>x</blockquote>"));
+        // Changed by the user: left alone.
+        let mut d = draft();
+        d.text = "Hi\n\n-- \nA.".into();
+        d.html = None;
+        swap_signature(&mut d, old, new);
+        assert_eq!(d.text, "Hi\n\n-- \nA.");
+        // From a sender without one.
+        let mut d = Draft { text: "Hi".into(), html: Some("<div>Hi</div>".into()), ..Default::default() };
+        swap_signature(&mut d, "", new);
+        assert_eq!(d.text, "Hi\n\n-- \nAlice at home");
+        assert_eq!(d.html.as_deref(), Some("<div>Hi</div><div><br></div><div>-- </div><div>Alice at home</div>"));
+    }
+
+    #[test]
+    fn a_time_in_the_past_is_not_taken() {
+        let now = crate::util::now();
+        assert!(typed_when("2020-01-01 10:00", now).is_none());
+        assert!(typed_when(&default_when(now), now).is_some_and(|t| t > now && t < now + 2 * 86400));
     }
 }

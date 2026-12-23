@@ -10,11 +10,11 @@ An email program for Windows, written in **Rust**.
 MailForge reads and sends mail from any provider that offers IMAP or POP3 and SMTP. It keeps a copy on your PC that you can search instantly, blocks tracking pictures and checks senders. Kurdish, Arabic and other right-to-left text is shown with joined letters and in the right order.
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.2-14B8A6?style=for-the-badge" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.1.0-14B8A6?style=for-the-badge" />
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-13.5%20MB-14B8A6?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-16.5%20MB-14B8A6?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,7 +22,7 @@ MailForge reads and sends mail from any provider that offers IMAP or POP3 and SM
   <img alt="OpenPGP" src="https://img.shields.io/badge/OpenPGP-sign%20%2B%20encrypt-3B82F6?style=flat-square" />
   <img alt="Right to left" src="https://img.shields.io/badge/Kurdish%20%2F%20Arabic-right%20to%20left-8B5CF6?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-221%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-260%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -41,7 +41,7 @@ MailForge reads and sends mail from any provider that offers IMAP or POP3 and SM
 ---
 
 > [!NOTE]
-> This is the first release. Synchronising, sending, drafts, rules, search and OpenPGP are covered by automated tests against a mail server running on the same computer (an in-process test server and GreenMail in a local container). It has not yet been used day to day with many providers. Please report problems with a particular provider in the issues.
+> Synchronising, sending, drafts, rules, search and OpenPGP are covered by automated tests against a mail server running on the same computer (an in-process test server and GreenMail in a local container). It has not yet been used day to day with many providers. Please report problems with a particular provider in the issues.
 
 ## ✨ Features
 
@@ -77,9 +77,9 @@ MailForge reads and sends mail from any provider that offers IMAP or POP3 and SM
 ### ✍️ Writing
 - Formatted or plain text; reply, reply all, forward and redirect
 - Drafts saved as you type, on this computer and in the server's Drafts folder
-- Signatures per address, templates, address suggestions while you type
+- Signatures per address (they follow the *From* you choose), templates, address suggestions while you type
 - Drag files in; warnings for a forgotten attachment, an empty subject or very large files
-- **Undo send** (10 seconds by default) and **send later**
+- **Undo send** (10 seconds by default) and **send later**, at any date and time
 - Right-to-left writing for Kurdish and Arabic
 - OpenPGP signing and encryption
 
@@ -88,7 +88,7 @@ MailForge reads and sends mail from any provider that offers IMAP or POP3 and SM
 
 ### 🗂️ Organising
 - Folders: create, rename, delete, empty; drag messages onto them
-- Star, tags, archive, snooze, quick filters, saved searches
+- Star, tags, archive, snooze until any date and time, quick filters, saved searches
 - Rules for new mail (move, tag, star, mark read, archive, junk, delete)
 - Junk: the server's Junk folder plus a filter that learns from you
 - One-click unsubscribe and block sender
@@ -198,6 +198,7 @@ Your mail, settings and keys are kept in `%LOCALAPPDATA%\MailForge`. Uninstallin
 - **Folders deleted on the server** (by another program or on the web) are not deleted here silently: their downloaded messages move to *Local folders → Removed from server*, which you can delete when you no longer need it. Messages that were never downloaded (headers only) cannot be kept.
 - **Delete** moves to Trash everywhere, Junk included. Deleting in Trash, **Shift+Delete**, and Delete in Junk on a server without a Trash folder remove mail for good, and always ask first.
 - **Big mailboxes.** Tested with 100 000 messages: lists, conversations and search answer in well under a second, and synchronising holds a few MB of memory at a time whatever the folder size (fetched in slices of 2 000).
+- **Sent mail the server does not store:** when the server refuses the copy for its Sent folder, it is kept in *Local folders → Sent, not saved on the server*.
 - A notification clicked after MailForge was closed does not start it again.
 - Formatted mail and the editor need the Microsoft Edge WebView2 runtime, which Windows 10 and 11 normally have. Without it, MailForge falls back to its simple viewer and a plain-text editor.
 - The folders of another mail program can be imported by pointing MailForge at its profile folder; MailForge never looks for them by itself.

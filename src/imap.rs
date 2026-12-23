@@ -811,6 +811,28 @@ impl Client {
         Ok(())
     }
 
+    /// Waits for the server's "go on" ("+"). Other news may come first.
+    fn wait_continuation(&mut self, tag: &str) -> Result<()> {
+        loop {
+            let resp = self.read_response()?;
+            if resp.starts_with(b"+") {
+                return Ok(());
+            }
+            if resp.starts_with(b"* ") {
+                match parse_untagged(&resp[2..]) {
+                    Untagged::Capability(c) => self.caps = c,
+                    u @ (Untagged::Exists(_) | Untagged::Expunge(_) | Untagged::Fetch(_) | Untagged::Vanished { .. }) => self.pending.push(u),
+                    _ => {}
+                }
+                continue;
+            }
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let Some(rest) = text.trim().strip_prefix(tag) else { continue };
+            let (_, msg) = status_code(rest.trim_start().split_once(' ').map(|x| x.1).unwrap_or(""));
+            return Err(Error::new(ErrorKind::Refused, if msg.trim().is_empty() { "The server refused the request.".into() } else { msg.trim().to_string() }));
+        }
+    }
+
     /// Reads until the tagged answer; returns the untagged responses and the
     /// tagged status code/text. NO and BAD become errors.
     fn finish(&mut self, tag: &str) -> Result<(Vec<Untagged>, Option<String>, String)> {
@@ -904,7 +926,7 @@ impl Client {
     /// Logs in with a user name and password (AUTHENTICATE PLAIN when
     /// offered, else LOGIN).
     pub fn login(&mut self, user: &str, password: &str) -> Result<()> {
-        if self.has("LOGINDISABLED") && self.has("AUTH=PLAIN") || (self.has("AUTH=PLAIN") && !user.is_ascii()) {
+        if self.has("LOGINDISABLED") && self.has("AUTH=PLAIN") || (self.has("AUTH=PLAIN") && !(user.is_ascii() && password.is_ascii())) {
             let payload = format!("\0{user}\0{password}");
             return self.authenticate("PLAIN", payload.as_bytes());
         }
@@ -934,10 +956,7 @@ impl Client {
             self.send(format!("{tag} AUTHENTICATE {mech} {b64}\r\n").as_bytes())?;
         } else {
             self.send(format!("{tag} AUTHENTICATE {mech}\r\n").as_bytes())?;
-            let resp = self.read_response()?;
-            if !resp.starts_with(b"+") {
-                return Err(Error::new(ErrorKind::Auth, String::from_utf8_lossy(&resp).trim().to_string()));
-            }
+            self.wait_continuation(&tag).map_err(auth_error)?;
             self.send(format!("{b64}\r\n").as_bytes())?;
         }
         // An error challenge ("+ <base64 json>") must be answered with an empty line.
@@ -973,6 +992,8 @@ impl Client {
     }
 
     /// Turns on CONDSTORE/QRESYNC where available (needed before SELECT).
+    /// Not UTF8=ACCEPT: it changes how folder names are written, and the
+    /// names here are always in modified UTF-7.
     pub fn enable_extensions(&mut self) -> Result<()> {
         if !self.has("ENABLE") {
             return Ok(());
@@ -982,9 +1003,6 @@ impl Client {
             want.push("QRESYNC");
         } else if self.has("CONDSTORE") {
             want.push("CONDSTORE");
-        }
-        if self.has("UTF8=ACCEPT") {
-            want.push("UTF8=ACCEPT");
         }
         if want.is_empty() {
             return Ok(());
@@ -1169,11 +1187,10 @@ impl Client {
         self.trace("C:", head.trim_end());
         self.send(head.as_bytes())?;
         if !plus {
-            let resp = self.read_response()?;
-            if !resp.starts_with(b"+") {
-                let text = String::from_utf8_lossy(&resp).to_string();
-                return Err(Error::new(ErrorKind::Refused, format!("The server refused to store the message: {}", text.trim())));
-            }
+            self.wait_continuation(&tag).map_err(|e| match e.kind {
+                ErrorKind::Refused => Error::new(ErrorKind::Refused, format!("The server refused to store the message: {}", e.message)),
+                _ => e,
+            })?;
         }
         self.stream.write_all(data)?;
         self.send(b"\r\n")?;
@@ -1235,22 +1252,15 @@ impl Client {
         let tag = self.next_tag();
         self.trace("C:", &format!("{tag} IDLE"));
         self.send(format!("{tag} IDLE\r\n").as_bytes())?;
-        let resp = self.read_response()?;
-        if !resp.starts_with(b"+") {
-            if resp.starts_with(b"* ") {
-                self.pending.push(parse_untagged(&resp[2..]));
-            }
-            // Finish whatever happened.
-            let _ = self.finish(&tag);
-            return Ok(if self.pending.is_empty() { IdleEnd::Timeout } else { IdleEnd::Changed });
-        }
+        self.wait_continuation(&tag)?;
         let started = Instant::now();
         let tcp_timeout = Duration::from_millis(500);
         if let Some(t) = self.stream.tcp() {
             let _ = t.set_read_timeout(Some(tcp_timeout));
         }
-        let mut end = IdleEnd::Timeout;
-        loop {
+        // News may have come just before the server started waiting.
+        let mut end = if self.pending.is_empty() { IdleEnd::Timeout } else { IdleEnd::Changed };
+        while end != IdleEnd::Changed {
             if stop.load(Ordering::Relaxed) {
                 end = IdleEnd::Stopped;
                 break;
@@ -1474,5 +1484,41 @@ mod tests {
         assert_eq!(parse_internal_date(&format_internal_date(ts)), Some(ts));
         assert_eq!(parse_internal_date(" 5-Dec-2026 13:04:05 -0500"), Some(ts + 5 * 3600));
         assert_eq!(quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn news_before_the_go_ahead_is_not_a_refusal() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            w.write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n").unwrap();
+            let mut line = String::new();
+            let mut stored = Vec::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let tag = line.split(' ').next().unwrap().to_string();
+                if line.contains("APPEND") {
+                    w.write_all(b"* 5 EXISTS\r\n+ go on\r\n").unwrap();
+                    let n: usize = line.trim_end().trim_end_matches('}').rsplit('{').next().unwrap().trim_end_matches('+').parse().unwrap();
+                    stored = vec![0; n];
+                    r.read_exact(&mut stored).unwrap();
+                    line.clear();
+                    r.read_line(&mut line).unwrap();
+                }
+                let caps = if line.contains("CAPABILITY") { "* CAPABILITY IMAP4rev1\r\n" } else { "" };
+                w.write_all(format!("{caps}{tag} OK done\r\n").as_bytes()).unwrap();
+                line.clear();
+            }
+            stored
+        });
+        let server = Server { host: "127.0.0.1".into(), port, security: Security::Plain, username: "u".into(), ..Default::default() };
+        let mut c = Client::connect(&server, Duration::from_secs(5)).unwrap();
+        c.append("Sent", &["\\Seen"], None, b"Subject: x\r\n\r\nx\r\n").unwrap();
+        c.logout();
+        drop(c);
+        assert_eq!(h.join().unwrap(), b"Subject: x\r\n\r\nx\r\n");
     }
 }

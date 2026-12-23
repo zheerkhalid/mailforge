@@ -7,7 +7,7 @@
 //! its command line to the running copy through `WM_COPYDATA` and exits.
 
 use crate::reg;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use windows::core::{w, PCWSTR};
@@ -68,6 +68,29 @@ pub fn hide_window(raw: isize) {
 pub fn is_visible(raw: isize) -> bool {
     // SAFETY: a window handle of this process; stale handles return false.
     raw != 0 && unsafe { IsWindowVisible(hwnd(raw)).as_bool() }
+}
+
+/// A frame was asked for while the window is hidden and has not run yet.
+static FRAME_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Makes the user interface run once more, also while its window is hidden.
+/// Windows sends no paint messages to hidden windows, and without one the
+/// window library never calls the program: new mail would not be announced
+/// and "Exit" in the tray menu would do nothing. So one is posted by hand.
+pub fn wake_window(raw: isize, repaint: impl Fn()) {
+    repaint();
+    if raw != 0 && !is_visible(raw) && !FRAME_ASKED.swap(true, Ordering::SeqCst) {
+        // SAFETY: posting to a window of this process; stale handles just fail.
+        let sent = unsafe { PostMessageW(hwnd(raw), WM_PAINT, WPARAM(0), LPARAM(0)) };
+        if sent.is_err() {
+            FRAME_ASKED.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// To be called at the start of every frame.
+pub fn frame_started() {
+    FRAME_ASKED.store(false, Ordering::SeqCst);
 }
 
 /// Is this window the one the user is working in right now?
@@ -565,6 +588,12 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if !is_visible(main_window()) {
+                with_state(|s| (s.wake)());
+            }
+            LRESULT(0)
+        }
         WM_UPDATE_TRAY => {
             sync_tray(window, false);
             LRESULT(0)
@@ -654,6 +683,8 @@ impl Desktop {
                     // arguments.
                     let _ = ChangeWindowMessageFilterEx(window, WM_COPYDATA, MSGFLT_ALLOW, None);
                     let _ = ready_tx.send(window.0 as isize);
+                    // Snoozed mail and the like, while the window is hidden.
+                    SetTimer(window, 1, 30_000, None);
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                         let _ = TranslateMessage(&msg);

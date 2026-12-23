@@ -72,6 +72,18 @@ pub fn ghost_button_enabled(ui: &mut Ui, text: &str, enabled: bool) -> Response 
     ui.add_enabled(enabled, button)
 }
 
+/// The one text field of a dialog: always has the focus. True when the user
+/// pressed Enter in it. (Asking for the focus before looking at Enter would
+/// hide that the field just gave it up.)
+pub fn dialog_field(ui: &mut Ui, edit: egui::TextEdit) -> bool {
+    let r = ui.add(edit);
+    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if !enter {
+        r.request_focus();
+    }
+    enter
+}
+
 /// A square icon-only button with a tooltip.
 pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> Response {
     let p = pal(ui);

@@ -155,10 +155,14 @@ fn write_zip(
     let mut buf = vec![0u8; 256 * 1024];
     for (rel, path, size) in files {
         let opts = opts.large_file(*size >= 0xFFFF_0000);
+        let mut f = match File::open(path) {
+            Ok(f) => f,
+            // Mail deleted while the backup runs.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && rel.starts_with("mail/") => continue,
+            Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+        };
         zip.start_file(format!("{DATA_PREFIX}{rel}"), opts)
             .map_err(|e| werr(&e))?;
-        let mut f = File::open(path)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         loop {
             let n = f
                 .read(&mut buf)

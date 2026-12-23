@@ -418,6 +418,11 @@ fn people_text(p: &Parsed) -> String {
     s
 }
 
+/// `after:` and `before:` mean days here, not in Greenwich.
+fn local_midnight(utc_midnight: i64) -> i64 {
+    utc_midnight - crate::sys::utc_offset_at(utc_midnight)
+}
+
 fn e(err: rusqlite::Error) -> String {
     format!("The mail database reported an error: {err}")
 }
@@ -433,6 +438,10 @@ impl Store {
         )
         .map_err(e)?;
         conn.execute_batch(SCHEMA).map_err(e)?;
+        // Letters compared as the search index compares them (see search.rs).
+        use rusqlite::functions::FunctionFlags;
+        conn.create_scalar_function("fold", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| Ok(search::normalize(&c.get::<String>(0)?)))
+            .map_err(e)?;
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '2')", []).map_err(e)?;
         let store = Store { conn, dir: dir.to_path_buf() };
         store.migrate()?;
@@ -588,11 +597,22 @@ impl Store {
     }
 
     pub fn folder_by_role(&self, account_id: i64, role: Role) -> Option<Folder> {
-        self.folders(account_id).into_iter().find(|f| f.role == role)
+        // Without counting the messages of every other folder.
+        let paths = self.folder_names(account_id, |r, _| r == role);
+        paths.first().and_then(|id| self.folder(*id))
     }
 
     pub fn folder_by_path(&self, account_id: i64, path: &str) -> Option<Folder> {
-        self.folders(account_id).into_iter().find(|f| f.path == path || (f.role == Role::Inbox && path.eq_ignore_ascii_case("INBOX")))
+        let found = self.folder_names(account_id, |r, p| p == path || (r == Role::Inbox && path.eq_ignore_ascii_case("INBOX")));
+        found.first().and_then(|id| self.folder(*id))
+    }
+
+    /// Ids of an account's folders whose role and path pass `want`, by path.
+    fn folder_names(&self, account_id: i64, want: impl Fn(Role, &str) -> bool) -> Vec<i64> {
+        let Ok(mut st) = self.conn.prepare_cached("SELECT id, role, path FROM folders WHERE account_id=? ORDER BY path") else { return Vec::new() };
+        st.query_map([account_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map(|rows| rows.flatten().filter(|(_, role, path)| want(Role::parse(role), path)).map(|x| x.0).collect())
+            .unwrap_or_default()
     }
 
     /// Adds a folder or updates its name details; returns its id.
@@ -668,10 +688,16 @@ impl Store {
         let hash = crate::util::hex(&Sha256::digest(raw));
         let rel = format!("{}/{}.eml", &hash[..2], &hash[2..]);
         let path = self.blob_path(&rel);
-        if !path.exists() {
-            crate::sys::write_atomic(&path, raw).map_err(|err| format!("Could not save the message file: {err}"))?;
+        // A file of another size was cut short by a crash or a full disk.
+        if !std::fs::metadata(&path).is_ok_and(|m| m.len() == raw.len() as u64) {
+            crate::sys::write_atomic_fast(&path, raw).map_err(|err| format!("Could not save the message file: {err}"))?;
         }
         Ok(rel)
+    }
+
+    /// Makes sure a message file is really on the disk.
+    pub fn sync_blob(&self, rel: &str) -> std::io::Result<()> {
+        std::fs::OpenOptions::new().write(true).open(self.blob_path(rel))?.sync_all()
     }
 
     pub fn read_blob(&self, rel: &str) -> Option<Vec<u8>> {
@@ -689,7 +715,6 @@ impl Store {
         }
     }
 
-    /// The raw message, if downloaded.
     /// Messages of a folder whose body is stored here.
     pub fn ids_with_body(&self, folder_id: i64) -> Vec<i64> {
         self.ids("SELECT id FROM messages WHERE folder_id=? AND blob IS NOT NULL", folder_id).unwrap_or_default()
@@ -701,6 +726,7 @@ impl Store {
         Some(self.blob_path(&blob?))
     }
 
+    /// The raw message, if downloaded.
     pub fn raw(&self, id: i64) -> Option<Vec<u8>> {
         let blob: Option<String> = self.conn.query_row("SELECT blob FROM messages WHERE id=?", [id], |r| r.get(0)).optional().ok()??;
         self.read_blob(&blob?)
@@ -1057,8 +1083,15 @@ impl Store {
         }
         for (list, col) in [(&q.from, "m.from_name || ' ' || m.from_addr"), (&q.to, "m.to_text || ' ' || m.cc_text")] {
             for v in list {
-                w.push(format!("{col} LIKE ?"));
-                args.push(Value::Text(format!("%{}%", v.replace('%', ""))));
+                if v.is_ascii() {
+                    w.push(format!("{col} LIKE ?"));
+                    args.push(Value::Text(format!("%{}%", v.replace('%', ""))));
+                } else {
+                    // LIKE only ignores the case of A to Z, and knows nothing
+                    // of the different forms of Arabic and Kurdish letters.
+                    w.push(format!("instr(fold({col}), ?) > 0"));
+                    args.push(Value::Text(search::normalize(v)));
+                }
             }
         }
         if !fts.is_empty() {
@@ -1086,11 +1119,11 @@ impl Store {
         }
         if let Some(a) = q.after {
             w.push("m.date>=?".into());
-            args.push(Value::Integer(a));
+            args.push(Value::Integer(local_midnight(a)));
         }
         if let Some(b) = q.before {
             w.push("m.date<?".into());
-            args.push(Value::Integer(b));
+            args.push(Value::Integer(local_midnight(b)));
         }
     }
 
@@ -1101,13 +1134,15 @@ impl Store {
         let w = self.view_where(view, quick, &mut args);
         let sql = if threads {
             format!(
+                // (`newest` comes from the row with the highest date: SQLite
+                // defines that for a query with one max().)
                 // The newest `limit` conversations first, then one row each.
                 // (Joining every message against every conversation made this
                 // take minutes on a 100 000-message mailbox.)
                 "SELECT {SUMMARY_COLS}, t.n, t.u FROM (
-                   SELECT m.thread_id AS tid, max(m.date) AS d, count(*) AS n, sum(m.flags&1=0) AS u FROM messages m WHERE {w}
+                   SELECT m.thread_id AS tid, max(m.date) AS d, count(*) AS n, sum(m.flags&1=0) AS u, m.id AS newest FROM messages m WHERE {w}
                    GROUP BY m.thread_id ORDER BY d DESC LIMIT {limit}
-                 ) t CROSS JOIN messages m ON m.id = (SELECT m2.id FROM messages m2 WHERE m2.thread_id=t.tid AND +m2.date=t.d AND m2.hidden=0 ORDER BY m2.id DESC LIMIT 1)
+                 ) t CROSS JOIN messages m ON m.id = t.newest
                  ORDER BY t.d DESC"
             )
         } else {
@@ -1133,6 +1168,19 @@ impl Store {
                 Vec::new()
             }
         }
+    }
+
+    /// The messages of a conversation in those folders where `view` shows
+    /// some of it: what an action on the conversation's row applies to.
+    pub fn thread_in_view(&self, view: &View, thread_id: i64) -> Vec<i64> {
+        let mut args = Vec::new();
+        let w = self.view_where(view, QuickFilter::default(), &mut args);
+        let sql = format!(
+            "SELECT x.id FROM messages x WHERE x.thread_id={thread_id} AND x.hidden=0 AND x.flags&8=0
+             AND x.folder_id IN (SELECT m.folder_id FROM messages m WHERE m.thread_id={thread_id} AND {w})"
+        );
+        let Ok(mut st) = self.conn.prepare(&sql) else { return Vec::new() };
+        st.query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
     }
 
     /// Every message of a conversation, oldest first, across folders (but
@@ -1571,5 +1619,38 @@ mod tests {
         s.snapshot(&snap).unwrap();
         assert!(snap.exists());
         let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn actions_on_a_conversation_stay_in_the_folders_shown() {
+        let s = Store::open_temp("thread-view").unwrap();
+        let inbox = s.upsert_folder(1, "INBOX", "/", Role::Inbox, false).unwrap();
+        let sent = s.upsert_folder(1, "Sent", "/", Role::Sent, false).unwrap();
+        let archive = s.upsert_folder(1, "Archive", "/", Role::Archive, false).unwrap();
+        let a = add(&s, inbox, 1, &msg("a@x", "Plan", "", "one"));
+        let b = add(&s, sent, 1, &msg("b@x", "Re: Plan", "References: <a@x>\r\n", "two"));
+        let c = add(&s, archive, 1, &msg("c@x", "Re: Plan", "References: <a@x>\r\n", "three"));
+        let d = add(&s, inbox, 2, &msg("d@x", "Re: Plan", "References: <a@x>\r\n", "four"));
+        let t = s.summary(a).unwrap().thread_id;
+        assert_eq!(s.thread(t).len(), 4);
+        let of = |v: View| {
+            let mut ids = s.thread_in_view(&v, t);
+            ids.sort();
+            ids
+        };
+        assert_eq!(of(View::Folder(inbox)), vec![a, d]);
+        assert_eq!(of(View::Unified(Role::Inbox)), vec![a, d]);
+        assert_eq!(of(View::Folder(archive)), vec![c]);
+        assert_eq!(of(View::Folder(sent)), vec![b]);
+    }
+
+    #[test]
+    fn a_search_for_a_sender_ignores_case_in_every_script() {
+        let s = Store::open_temp("fold").unwrap();
+        let inbox = s.upsert_folder(1, "INBOX", "/", Role::Inbox, false).unwrap();
+        add(&s, inbox, 1, "From: \u{c9}mile Zola <emile@example.test>\r\nTo: b@example.test\r\nSubject: x\r\nMessage-ID: <e@x>\r\n\r\nx\r\n".as_bytes());
+        for q in ["from:\u{e9}mile", "from:EMILE@", "from:zola"] {
+            assert_eq!(s.list(&View::Search(q.into()), Default::default(), false, 10).len(), 1, "{q}");
+        }
     }
 }

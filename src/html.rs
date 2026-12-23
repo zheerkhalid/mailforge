@@ -149,13 +149,28 @@ pub struct LinkInfo {
     pub mismatch: bool,
 }
 
+/// Whether text such as `bank.example` ends the way a site name does, and is
+/// not a file name (`report.pdf`), a version (`v2.0.1`) or a product
+/// (`Node.js`). With a path after it, it is always taken for an address.
+fn ends_like_a_site(t: &str) -> bool {
+    const FILES: &[&str] = &[
+        "7z", "avi", "bat", "bmp", "cfg", "cmd", "conf", "cpp", "css", "csv", "dll", "doc", "docm", "docx", "eml", "exe", "gif", "htm", "html", "ico", "ics", "ini", "iso",
+        "jar", "java", "jpeg", "jpg", "js", "json", "jsx", "log", "mkv", "mp3", "mp4", "msi", "odp", "ods", "odt", "pdf", "php", "png", "pps", "ppsx", "ppt", "pptx", "psd",
+        "ps1", "rar", "rtf", "sql", "svg", "tar", "tif", "tiff", "tsx", "ttf", "txt", "vcf", "wav", "webp", "xls", "xlsm", "xlsx", "xml", "yaml", "yml",
+    ];
+    let host = t.split(['/', '?', '#', ':']).next().unwrap_or(t);
+    let last = host.trim_end_matches(['.', ',', ')', ';']).rsplit('.').next().unwrap_or("").to_lowercase();
+    let letters = last.chars().count() >= 2 && (last.starts_with("xn--") || last.chars().all(char::is_alphabetic));
+    letters && (host.len() < t.len() || !FILES.contains(&last.as_str()))
+}
+
 /// Whether a link's visible text claims a different site than its target.
 pub fn link_mismatch(text: &str, href: &str) -> bool {
     let t = text.trim();
     let looks_like_url = t.starts_with("http://")
         || t.starts_with("https://")
         || t.starts_with("www.")
-        || (t.contains('.') && !t.contains(' ') && t.len() < 100 && !t.contains('@'));
+        || (t.contains('.') && !t.contains(' ') && t.len() < 100 && !t.contains('@') && ends_like_a_site(t));
     if !looks_like_url {
         return false;
     }
@@ -210,14 +225,20 @@ fn tiny(v: Option<&str>) -> bool {
         .is_some_and(|n| n <= 2.0)
 }
 
+/// Whether an inline style hides an image or shrinks it to nothing. Looks at
+/// whole properties: `border-width:0`, `line-height:0` or `max-width:100%`
+/// say nothing about the size.
 fn style_has_tiny(style: &str) -> bool {
-    let s = style.to_ascii_lowercase().replace(' ', "");
-    s.contains("display:none")
-        || s.contains("width:1px")
-        || s.contains("height:1px")
-        || s.contains("width:0")
-        || s.contains("height:0")
-        || s.contains("visibility:hidden")
+    style.to_ascii_lowercase().split(';').any(|d| {
+        let Some((name, value)) = d.split_once(':') else { return false };
+        let value = value.trim().trim_end_matches("!important").trim();
+        match name.trim() {
+            "width" | "height" | "max-width" | "max-height" => tiny(Some(value)),
+            "display" => value == "none",
+            "visibility" => value == "hidden",
+            _ => false,
+        }
+    })
 }
 
 /// Reads CSS the way a browser tokenises it, as far as the scrubber cares:
@@ -1369,5 +1390,25 @@ mod tests {
     fn text_to_html_marks_rtl_lines() {
         let h = text_to_html("Hello <you>\nسڵاو\n");
         assert_eq!(h, "<div>Hello &lt;you&gt;</div><div dir=\"rtl\">سڵاو</div>");
+    }
+
+    #[test]
+    fn only_really_tiny_images_count_as_trackers() {
+        for s in ["width:1px", "WIDTH: 0", "color:red; height : 1px !important", "display:none", "visibility: hidden"] {
+            assert!(style_has_tiny(s), "{s}");
+        }
+        for s in ["border-width:0", "line-height:0;width:600px", "max-width:100%", "width:100px", "min-height:0", "outline-width:1px", ""] {
+            assert!(!style_has_tiny(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn file_names_and_versions_are_not_addresses() {
+        for t in ["report.pdf", "v2.0.1", "Node.js", "3.14"] {
+            assert!(!link_mismatch(t, "https://files.example.test/x"), "{t}");
+        }
+        for t in ["bank.example", "www.bank.example/login", "https://bank.example"] {
+            assert!(link_mismatch(t, "https://evil.example.test/x"), "{t}");
+        }
     }
 }

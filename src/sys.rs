@@ -7,7 +7,8 @@ use windows::Win32::Foundation::{HLOCAL, HWND, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::System::Time::{GetTimeZoneInformation, SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -46,6 +47,37 @@ pub fn local_utc_offset() -> i64 {
         _ => {}
     }
     -(bias as i64) * 60
+}
+
+/// Seconds to add to UTC to get local time at the moment `ts`: in summer
+/// not the same as in winter.
+pub fn utc_offset_at(ts: i64) -> i64 {
+    let c = crate::util::civil(ts, 0);
+    if !(1601..=9999).contains(&c.year) {
+        return local_utc_offset();
+    }
+    let utc = SYSTEMTIME {
+        wYear: c.year as u16,
+        wMonth: c.month as u16,
+        wDayOfWeek: 0,
+        wDay: c.day as u16,
+        wHour: c.hour as u16,
+        wMinute: c.minute as u16,
+        wSecond: c.second as u16,
+        wMilliseconds: 0,
+    };
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: plain in/out parameters; None means the current time zone.
+    if unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_err() {
+        return local_utc_offset();
+    }
+    crate::util::timestamp(local.wYear as i64, local.wMonth as u32, local.wDay as u32, local.wHour as u32, local.wMinute as u32, local.wSecond as u32) - ts
+}
+
+/// The UTC time of a local wall-clock time, given as if it were UTC.
+pub fn local_to_utc(wall: i64) -> i64 {
+    let guess = wall - utc_offset_at(wall);
+    wall - utc_offset_at(guess)
 }
 
 /// `ShellExecute` with a verb (`open`, `print`...).
@@ -168,20 +200,52 @@ pub fn attach_console() {
     }
 }
 
-/// Writes `bytes` to `path` atomically: a temporary file next to it, then a rename.
+/// Writes `bytes` to `path` atomically: a temporary file next to it, written
+/// through to the disk, then a rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    match std::fs::rename(&tmp, path) {
+    write_beside(path, bytes, true)
+}
+
+/// Like [`write_atomic`] without waiting for the disk: for the thousands of
+/// message files of a download, which the server still has.
+pub fn write_atomic_fast(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_beside(path, bytes, false)
+}
+
+fn write_beside(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    // Two threads may write the same file at the same moment.
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        if durable {
+            f.sync_all()?;
+        }
+        Ok(())
+    });
+    match written.and_then(|_| std::fs::rename(&tmp, path)) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
     }
+}
+
+/// Whether any part of a window is on a screen (one may have been unplugged
+/// since the position was saved).
+pub fn window_on_screen(raw: isize) -> bool {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    // SAFETY: a stale handle just gives no monitor.
+    raw == 0 || !unsafe { MonitorFromWindow(HWND(raw as *mut _), MONITOR_DEFAULTTONULL) }.is_invalid()
 }
 
 /// A plain Windows message box (for errors before the window exists).
@@ -254,5 +318,37 @@ mod tests {
     fn offset_is_sane() {
         let o = local_utc_offset();
         assert!((-14 * 3600..=14 * 3600).contains(&o));
+    }
+
+    #[test]
+    fn local_times_convert_both_ways() {
+        for ts in [1_767_225_600, 1_782_900_000, 1_798_000_000] {
+            assert_eq!(local_to_utc(ts + utc_offset_at(ts)), ts);
+        }
+        let now = crate::util::now();
+        assert_eq!(utc_offset_at(now), local_utc_offset());
+    }
+
+    #[test]
+    fn two_writers_of_one_file_do_not_disturb_each_other() {
+        let dir = std::env::temp_dir().join(format!("mf-atomic-{}", crate::util::random_hex(6)));
+        let path = dir.join("x.json");
+        std::thread::scope(|s| {
+            for t in 0..4u8 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..25 {
+                        // Windows may refuse to replace a file at the very
+                        // moment another thread does; it must never be mixed.
+                        let _ = write_atomic(path, &[t; 5000]);
+                    }
+                });
+            }
+        });
+        let got = std::fs::read(&path).unwrap();
+        assert_eq!(got.len(), 5000);
+        assert!(got.iter().all(|b| *b == got[0]));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary files left");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -35,6 +35,8 @@ pub(crate) struct PagesState {
     pub job_result: Option<Result<String, String>>,
     pub remove_account: Option<i64>,
     pub identity_account: Option<i64>,
+    /// Date and time typed for "send later" and "snooze".
+    pub when: String,
 }
 
 fn start_job(app: &mut App, label: &str, f: impl FnOnce(&Store) -> Result<String, String> + Send + 'static) {
@@ -59,11 +61,16 @@ fn row_buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 impl App {
-    fn poll_job(&mut self) {
+    pub(crate) fn poll_job(&mut self) {
         let Some(job) = &self.pages.job else { return };
         if let Ok(r) = job.rx.try_recv() {
             self.pages.job = None;
-            self.pages.job_result = Some(r);
+            // These pages show the result in place; elsewhere it is a message.
+            match (self.page, r) {
+                (Page::Settings | Page::Contacts, r) => self.pages.job_result = Some(r),
+                (_, Ok(t)) => self.toast(t),
+                (_, Err(e)) => self.error(e),
+            }
             self.refresh_folders();
             self.list_dirty = true;
         }
@@ -87,7 +94,6 @@ impl App {
     // ================================================================ settings
 
     pub(crate) fn settings_page(&mut self, ctx: &egui::Context) {
-        self.poll_job();
         if let Some(id) = self.pages.edit_account.take() {
             if let Some(w) = Wizard::edit(self, id) {
                 self.wizard = Some(w);
@@ -230,7 +236,9 @@ impl App {
                     let exe = std::env::current_exe().unwrap_or_default();
                     match crate::mailto::register(&exe) {
                         Ok(()) => {
-                            let _ = crate::mailto::open_default_apps_settings();
+                            if let Err(e) = crate::mailto::open_default_apps_settings() {
+                                self.error(e);
+                            }
                             self.toast("Done. Pick MailForge for email in the Windows settings that just opened.");
                         }
                         Err(e) => self.error(e),
@@ -239,7 +247,9 @@ impl App {
             }
             if registered {
                 if widgets::ghost_button(ui, "Open Default apps").clicked() {
-                    let _ = crate::mailto::open_default_apps_settings();
+                    if let Err(e) = crate::mailto::open_default_apps_settings() {
+                        self.error(e);
+                    }
                 }
                 if widgets::ghost_button(ui, "Stop opening email links").clicked() {
                     if let Err(e) = crate::mailto::unregister() {
@@ -752,7 +762,7 @@ impl App {
                 let fp: String = k.info.fingerprint.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).to_string()).collect::<Vec<_>>().join(" ");
                 ui.label(RichText::new(fp).monospace().color(p.muted).font(regular(12.0)));
                 if let Some(e) = k.info.expires {
-                    ui.label(RichText::new(format!("Expires {}", crate::util::short_date(e, crate::util::now(), crate::sys::local_utc_offset()))).color(p.faint).font(regular(12.0)));
+                    ui.label(RichText::new(format!("Expires {}", crate::util::short_date(e, crate::util::now(), crate::sys::utc_offset_at(e)))).color(p.faint).font(regular(12.0)));
                 }
                 row_buttons(ui, |ui| {
                     if widgets::ghost_button(ui, "Copy public key").clicked() {
@@ -896,8 +906,12 @@ impl App {
                     start_job(self, "Importing…", move |s| {
                         let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let mut imp = crate::local::Importer::new(s, &name)?;
-                        crate::import::read_eml_folder(&dir, &mut |m| imp.add(m))?;
-                        Ok(plural(imp.count, "message imported", "messages imported"))
+                        let (_, unread) = crate::import::read_eml_folder(&dir, &mut |m| imp.add(m))?;
+                        let mut text = plural(imp.count, "message imported", "messages imported");
+                        if unread > 0 {
+                            text.push_str(&format!(", {} skipped", plural(unread, "empty or unreadable file", "empty or unreadable files")));
+                        }
+                        Ok(text)
                     });
                 }
             }
@@ -914,12 +928,13 @@ impl App {
             if widgets::ghost_button(ui, "Profile folder of another mail program…").on_hover_text("A folder with mbox files and .msf indexes").clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     start_job(self, "Importing…", move |s| {
-                        let folders = crate::import::scan_thunderbird_profile(&dir)?;
                         let mut imp = crate::local::Importer::new(s, "Imported profile")?;
-                        for f in folders {
-                            crate::import::read_mbox(&f.path, f.folder.clone(), &mut |m| imp.add(m))?;
+                        let failed = imp.add_profile(&dir)?;
+                        let mut text = plural(imp.count, "message imported", "messages imported");
+                        if !failed.is_empty() {
+                            text.push_str(&format!(". Not read: {}", failed.join("; ")));
                         }
-                        Ok(plural(imp.count, "message imported", "messages imported"))
+                        Ok(text)
                     });
                 }
             }
@@ -930,22 +945,14 @@ impl App {
             let name = self.folder(f).map(|f| f.name()).unwrap_or_default();
             if widgets::ghost_button(ui, &format!("Save \"{name}\" as an mbox file…")).clicked() {
                 if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{}.mbox", crate::util::safe_file_name(&name))).save_file() {
-                    let ids = self.store.folder_message_ids(f);
-                    let r = (|| -> Result<usize, String> {
-                        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
-                        let mut n = 0;
-                        for id in ids {
-                            if let (Some(raw), Some(s)) = (self.store.raw(id), self.store.summary(id)) {
-                                crate::import::write_mbox_message(&mut out, &raw, s.date).map_err(|e| e.to_string())?;
-                                n += 1;
-                            }
+                    start_job(self, "Saving the folder…", move |s| {
+                        let (n, missing) = crate::local::export_mbox(s, f, &path)?;
+                        let mut text = plural(n, "message saved", "messages saved");
+                        if missing > 0 {
+                            text.push_str(&format!(". {} not downloaded yet and left out", plural(missing, "message is", "messages are")));
                         }
-                        Ok(n)
-                    })();
-                    match r {
-                        Ok(n) => self.toast(plural(n, "message saved", "messages saved")),
-                        Err(e) => self.error(e),
-                    }
+                        Ok(text)
+                    });
                 }
             }
         } else {
@@ -956,7 +963,8 @@ impl App {
         ui.label(RichText::new("A backup holds your settings, accounts, contacts, keys and downloaded mail in one zip file. Passwords are not included: Windows protects them for this computer only.").color(p.muted));
         row_buttons(ui, |ui| {
             if widgets::ghost_button(ui, "Create a backup…").clicked() {
-                let c = crate::util::civil(crate::util::now(), crate::sys::local_utc_offset());
+                let now = crate::util::now();
+                let c = crate::util::civil(now, crate::sys::utc_offset_at(now));
                 let name = format!("MailForge backup {}-{:02}-{:02}.zip", c.year, c.month, c.day);
                 if let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() {
                     let snap = self.store.dir.join("backup-snapshot.db");
@@ -978,7 +986,7 @@ impl App {
                         self.toast("Not available in the demo.");
                     } else {
                         match crate::backup::stage_restore(&zip, &self.store.dir) {
-                            Ok(i) => self.modal = Some(Modal::Info { title: "Restart to finish".into(), text: format!("The backup from {} will be restored the next time MailForge starts. Your current data is kept in a \"before-restore\" folder.", crate::util::long_date(i.created, crate::sys::local_utc_offset())) }),
+                            Ok(i) => self.modal = Some(Modal::Info { title: "Restart to finish".into(), text: format!("The backup from {} will be restored the next time MailForge starts. Your current data is kept in a \"before-restore\" folder.", crate::util::long_date(i.created, crate::sys::utc_offset_at(i.created))) }),
                             Err(e) => self.error(e),
                         }
                     }
@@ -1002,7 +1010,6 @@ impl App {
     // ================================================================ contacts
 
     pub(crate) fn contacts_page(&mut self, ctx: &egui::Context) {
-        self.poll_job();
         let p = pal_ctx(ctx);
         let all = crate::contacts::list(&self.store);
         egui::SidePanel::left("contacts-list").default_width(360.0).frame(Frame::new().fill(p.rail).inner_margin(Margin::symmetric(10, 12))).show(ctx, |ui| {
@@ -1237,6 +1244,7 @@ impl App {
             Modal::DeleteFolder(_) => "Delete folder?",
             Modal::EmptyFolder(_) => "Empty folder?",
             Modal::Snooze(_) => "Snooze until…",
+            Modal::SendAt => "Send later",
             Modal::NewTag { .. } => "New tag",
             Modal::SaveSearch { .. } => "Save search",
             Modal::Info { title, .. } => title.as_str(),
@@ -1268,7 +1276,7 @@ impl App {
                         }
                         row_buttons(ui, |ui| {
                             if widgets::primary_button(ui, "Open in the browser", true).clicked() {
-                                let _ = crate::sys::open_url(url);
+                                self.open_link(url);
                                 keep = false;
                             }
                             if widgets::ghost_button(ui, "Copy link").clicked() {
@@ -1362,9 +1370,7 @@ impl App {
                         });
                     }
                     Modal::NewFolder { account, parent, name } => {
-                        let r = ui.add(egui::TextEdit::singleline(name).hint_text("Folder name").desired_width(f32::INFINITY));
-                        r.request_focus();
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter = widgets::dialog_field(ui, egui::TextEdit::singleline(name).hint_text("Folder name").desired_width(f32::INFINITY));
                         row_buttons(ui, |ui| {
                             if (widgets::primary_button(ui, "Create", !name.trim().is_empty()).clicked() || enter) && !name.trim().is_empty() {
                                 match crate::actions::create_folder(&self.store, *account, *parent, name.trim()) {
@@ -1379,11 +1385,9 @@ impl App {
                         });
                     }
                     Modal::RenameFolder { id, name } => {
-                        let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                        r.request_focus();
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter = widgets::dialog_field(ui, egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                         row_buttons(ui, |ui| {
-                            if widgets::primary_button(ui, "Rename", !name.trim().is_empty()).clicked() || enter {
+                            if (widgets::primary_button(ui, "Rename", !name.trim().is_empty()).clicked() || enter) && !name.trim().is_empty() {
                                 match crate::actions::rename_folder(&self.store, *id, name.trim()) {
                                     Ok(()) => keep = false,
                                     Err(e) => self.error(e),
@@ -1436,22 +1440,42 @@ impl App {
                         ui.label(RichText::new("The message leaves the list and comes back to the top at the chosen time.").color(p.muted));
                         let off = crate::sys::local_utc_offset();
                         let now = crate::util::now();
-                        let today = (now + off) - (now + off).rem_euclid(86400) - off;
-                        let wd = crate::util::civil(now, off).weekday as i64; // 0 = Thursday
-                        let to_sat = ((2 - wd).rem_euclid(7)).max(1);
-                        let to_mon = ((4 - wd).rem_euclid(7)).max(1);
+                        let today = (now + off) - (now + off).rem_euclid(86400);
+                        let at = |wall: i64| crate::sys::local_to_utc(today + wall);
+                        let wd = crate::util::civil(now, off).weekday;
+                        let to_sat = crate::util::days_until(wd, super::composer::SATURDAY);
+                        let to_mon = crate::util::days_until(wd, super::composer::MONDAY);
                         for (label, t) in [
                             ("In 3 hours", now + 3 * 3600),
-                            ("This evening (18:00)", today + 18 * 3600),
-                            ("Tomorrow morning (08:00)", today + 86400 + 8 * 3600),
-                            ("This weekend (Saturday 09:00)", today + to_sat * 86400 + 9 * 3600),
-                            ("Next week (Monday 08:00)", today + to_mon * 86400 + 8 * 3600),
+                            ("This evening (18:00)", at(18 * 3600)),
+                            ("Tomorrow morning (08:00)", at(86400 + 8 * 3600)),
+                            ("This weekend (Saturday 09:00)", at(to_sat * 86400 + 9 * 3600)),
+                            ("Next week (Monday 08:00)", at(to_mon * 86400 + 8 * 3600)),
                         ] {
-                            if t > now + 60 && ui.add_sized(vec2(ui.available_width(), 30.0), egui::Button::new(format!("{label}   ·   {}", crate::util::short_date(t, now, off)))).clicked() {
+                            if t > now + 60 && ui.add_sized(vec2(ui.available_width(), 30.0), egui::Button::new(format!("{label}   ·   {}", crate::util::short_date(t, now, crate::sys::utc_offset_at(t))))).clicked() {
                                 let ids = ids.clone();
                                 self.do_snooze(&ids, t);
                                 keep = false;
                             }
+                        }
+                        if let Some(t) = self.when_field(ui, "Snooze") {
+                            let ids = ids.clone();
+                            self.do_snooze(&ids, t);
+                            keep = false;
+                        }
+                        row_buttons(ui, |ui| {
+                            if widgets::ghost_button(ui, "Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                    }
+                    Modal::SendAt => {
+                        ui.label(RichText::new("The message waits in the Outbox until then. MailForge must be running at that time.").color(p.muted));
+                        if let Some(t) = self.when_field(ui, "Choose") {
+                            if let Some(c) = &mut self.composer {
+                                c.send_at = Some(t);
+                            }
+                            keep = false;
                         }
                         row_buttons(ui, |ui| {
                             if widgets::ghost_button(ui, "Cancel").clicked() {
@@ -1460,12 +1484,10 @@ impl App {
                         });
                     }
                     Modal::NewTag { ids, name } => {
-                        let r = ui.add(egui::TextEdit::singleline(name).hint_text("Tag name, e.g. Waiting").desired_width(f32::INFINITY));
-                        r.request_focus();
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter = widgets::dialog_field(ui, egui::TextEdit::singleline(name).hint_text("Tag name, e.g. Waiting").desired_width(f32::INFINITY));
                         row_buttons(ui, |ui| {
                             if (widgets::primary_button(ui, "Create", !name.trim().is_empty()).clicked() || enter) && !name.trim().is_empty() {
-                                let kw = crate::actions::keyword_from_label(name.trim());
+                                let kw = crate::actions::keyword_for_tag(name);
                                 let n = self.store.tags().len();
                                 let colors = [0x14b8a6u32, 0x3b82f6, 0xf59e0b, 0xec4899, 0x8b5cf6, 0x22c55e, 0xef4444];
                                 match self.store.save_tag(&kw, name.trim(), colors[n % colors.len()]) {
@@ -1488,10 +1510,9 @@ impl App {
                     }
                     Modal::SaveSearch { name, query } => {
                         ui.label(RichText::new(format!("Search: {query}")).color(p.muted));
-                        let r = ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(f32::INFINITY));
-                        r.request_focus();
+                        let enter = widgets::dialog_field(ui, egui::TextEdit::singleline(name).hint_text("Name").desired_width(f32::INFINITY));
                         row_buttons(ui, |ui| {
-                            if widgets::primary_button(ui, "Save", !name.trim().is_empty()).clicked() {
+                            if (widgets::primary_button(ui, "Save", !name.trim().is_empty()).clicked() || enter) && !name.trim().is_empty() {
                                 match self.store.save_search(name.trim(), query) {
                                     Ok(_) => keep = false,
                                     Err(e) => self.error(e),
@@ -1568,7 +1589,9 @@ impl App {
                         ui.label(RichText::new("Open it only if you expected this file from someone you trust.").color(p.muted));
                         row_buttons(ui, |ui| {
                             if widgets::danger_button(ui, "Open anyway", true).clicked() {
-                                let _ = crate::sys::open_file(path);
+                                if let Err(e) = crate::sys::open_file(path) {
+                                    self.error(e);
+                                }
                                 keep = false;
                             }
                             if widgets::ghost_button(ui, "Show in folder").clicked() {
@@ -1599,7 +1622,6 @@ impl App {
                         if items.is_empty() {
                             ui.label(RichText::new("Nothing is waiting to be sent.").color(p.muted));
                         }
-                        let off = crate::sys::local_utc_offset();
                         for o in items {
                             Frame::new().fill(p.hover).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -1614,7 +1636,10 @@ impl App {
                                 } else if o.status == "sending" || o.status == "data" {
                                     ui.label(RichText::new("Sending…").color(p.faint));
                                 } else {
-                                    ui.label(RichText::new(format!("Sends {}", crate::util::long_date(o.send_at, off))).color(p.faint));
+                                    ui.label(RichText::new(format!("Sends {}", crate::util::long_date(o.send_at, crate::sys::utc_offset_at(o.send_at)))).color(p.faint));
+                                    if !o.error.is_empty() {
+                                        ui.label(RichText::new(format!("The last try failed: {}", o.error)).color(p.warn));
+                                    }
                                 }
                                 row_buttons(ui, |ui| {
                                     if o.status == "ask" && widgets::ghost_button(ui, "It was sent").clicked() {
@@ -1626,13 +1651,19 @@ impl App {
                                             e.poke_outbox();
                                         }
                                     }
-                                    if widgets::ghost_button(ui, "Cancel and edit").clicked() {
-                                        if let Some(d) = crate::sync::cancel_send(&self.store, o.id) {
-                                            if let Some(draft) = crate::sync::load_draft(&self.store, d) {
-                                                self.composer = Some(super::composer::Composer::from_draft(self, draft, d));
-                                                self.page = Page::Mail;
-                                                keep = false;
-                                            }
+                                    // Redirects and answers to invitations have no draft to go back to.
+                                    let editable = o.draft_id > 0;
+                                    if widgets::ghost_button(ui, if editable { "Cancel and edit" } else { "Do not send" }).clicked() {
+                                        match crate::sync::cancel_send(&self.store, o.id) {
+                                            Some(d) => match crate::sync::load_draft(&self.store, d) {
+                                                Some(draft) => {
+                                                    let c = super::composer::Composer::from_draft(self, draft, d);
+                                                    self.open_composer(c);
+                                                    keep = false;
+                                                }
+                                                None => self.toast("Sending cancelled."),
+                                            },
+                                            None => self.error("Too late: the message is being sent or was sent already."),
                                         }
                                     }
                                 });
@@ -1659,14 +1690,44 @@ impl App {
         }
     }
 
+    /// A field for a date and time; Some when the user confirmed one that is
+    /// still to come.
+    fn when_field(&mut self, ui: &mut Ui, button: &str) -> Option<i64> {
+        let p = pal(ui);
+        let now = crate::util::now();
+        if self.pages.when.is_empty() {
+            self.pages.when = super::composer::default_when(now);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new(if button == "Snooze" { "Or a date and time of your own" } else { "Date and time" }).color(p.muted));
+        let mut done = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.pages.when).desired_width(180.0).hint_text("2026-12-31 08:00"));
+            done = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            done |= ui.button(button).clicked();
+        });
+        let t = super::composer::typed_when(&self.pages.when, now);
+        match t {
+            Some(t) => ui.label(RichText::new(crate::util::long_date(t, crate::sys::utc_offset_at(t))).color(p.accent)),
+            None => ui.label(RichText::new("Write a time still to come, such as 2026-12-31 08:00 or 18:30.").color(p.warn)),
+        };
+        let t = t.filter(|_| done)?;
+        self.pages.when.clear();
+        Some(t)
+    }
+
     fn unsubscribe(&mut self, id: i64, https: Option<String>, mailto: Option<String>, one_click: bool) -> Result<String, String> {
         if self.demo {
             return Ok("This is the demo: nothing was sent.".into());
         }
         if one_click {
-            if let Some(u) = &https {
-                crate::unsubscribe::one_click(u)?;
-                return Ok("Unsubscribed".into());
+            if let Some(u) = https {
+                if self.pages.job.is_some() {
+                    return Err("Wait until the current task is finished.".into());
+                }
+                // A slow server must not freeze the window.
+                start_job(self, "Unsubscribing…", move |_| crate::unsubscribe::one_click(&u).map(|_| "Unsubscribed".into()));
+                return Ok("Asking the list to remove you…".into());
             }
         }
         if let Some(m) = mailto {
@@ -1705,7 +1766,7 @@ impl App {
                     Frame::new().fill(p.hover).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new(if d.subject.is_empty() { "(no subject)" } else { &d.subject }).font(semibold(14.0)));
-                        ui.label(RichText::new(format!("To {} · {}", if d.to.is_empty() { "(nobody yet)" } else { &d.to }, crate::util::long_date(*updated, crate::sys::local_utc_offset()))).color(p.muted));
+                        ui.label(RichText::new(format!("To {} · {}", if d.to.is_empty() { "(nobody yet)" } else { &d.to }, crate::util::long_date(*updated, crate::sys::utc_offset_at(*updated)))).color(p.muted));
                         row_buttons(ui, |ui| {
                             if widgets::ghost_button(ui, "Continue writing").clicked() {
                                 edit = Some((*id, d.clone()));
@@ -1720,12 +1781,23 @@ impl App {
             });
         });
         if let Some((id, d)) = edit {
-            self.composer = Some(super::composer::Composer::from_draft(self, d, id));
-            self.page = Page::Mail;
+            // Already open: only show it, or the text typed since would go.
+            if self.composer.as_ref().is_some_and(|c| c.draft_id == id) {
+                self.page = Page::Mail;
+            } else {
+                let c = super::composer::Composer::from_draft(self, d, id);
+                self.open_composer(c);
+            }
             open = false;
         }
         if let Some(id) = discard {
-            let _ = crate::sync::discard_draft(&self.store, id);
+            if let Err(e) = crate::sync::discard_draft(&self.store, id) {
+                self.error(e);
+            }
+            // The open message is that draft: it is gone as well.
+            if self.composer.as_ref().is_some_and(|c| c.draft_id == id) {
+                self.composer = None;
+            }
             self.refresh_folders();
         }
         if !open {

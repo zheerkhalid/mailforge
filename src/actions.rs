@@ -90,6 +90,18 @@ pub fn keyword_from_label(label: &str) -> String {
         .collect()
 }
 
+/// The keyword of a new tag. Servers only take ASCII there, so a label in
+/// another script ("گرنگ") gets a keyword made from its hash; the label itself
+/// is kept here.
+pub fn keyword_for_tag(label: &str) -> String {
+    let label = label.trim();
+    if label.is_ascii() {
+        return keyword_from_label(label);
+    }
+    use sha2::{Digest, Sha256};
+    format!("tag-{}", &crate::util::hex(&Sha256::digest(label.as_bytes()))[..10])
+}
+
 /// Moves messages to another folder of the same account.
 pub fn move_to(store: &Store, ids: &[i64], dest: i64) -> Result<(), String> {
     let dest_folder = store.folder(dest).ok_or("The folder no longer exists.")?;
@@ -195,7 +207,7 @@ pub fn local_folder(store: &Store, account_id: i64, role: Role) -> Option<i64> {
 }
 
 /// The folder for a role, creating it on the server if the account has none.
-fn role_folder(store: &Store, account_id: i64, role: Role) -> Result<i64, String> {
+pub(crate) fn role_folder(store: &Store, account_id: i64, role: Role) -> Result<i64, String> {
     if let Some(id) = local_folder(store, account_id, role) {
         return Ok(id);
     }
@@ -338,10 +350,20 @@ pub fn rename_folder(store: &Store, id: i64, new_name: &str) -> Result<(), Strin
     if new_name.is_empty() {
         return Err("Enter a folder name.".into());
     }
+    if !f.delim.is_empty() && new_name.contains(f.delim.as_str()) {
+        return Err(format!("A folder name cannot contain \"{}\".", f.delim));
+    }
     let new_path = match f.path.rfind(f.delim.as_str()).filter(|_| !f.delim.is_empty()) {
         Some(i) => format!("{}{}{new_name}", &f.path[..i], f.delim),
         None => new_name.to_string(),
     };
+    if new_path == f.path {
+        return Ok(());
+    }
+    // "Bills" to "bills" is still the same folder.
+    if store.folder_by_path(f.account_id, &new_path).is_some_and(|x| x.id != id) {
+        return Err("A folder with that name already exists.".into());
+    }
     // Sub-folders move along.
     let prefix = format!("{}{}", f.path, f.delim);
     for sub in store.folders(f.account_id) {
@@ -476,5 +498,28 @@ y
         assert!(delete_folder(&s, inbox).is_err());
         delete_folder(&s, c).unwrap();
         assert!(s.folder(c).is_none());
+    }
+
+    #[test]
+    fn tags_in_other_scripts_get_a_keyword() {
+        assert_eq!(keyword_for_tag(" Project X "), "Project_X");
+        let k = keyword_for_tag("گرنگ");
+        assert!(k.starts_with("tag-") && k.is_ascii() && k.len() == 14, "{k}");
+        assert_eq!(k, keyword_for_tag("گرنگ"));
+        assert_ne!(k, keyword_for_tag("کار"));
+    }
+
+    #[test]
+    fn renaming_never_merges_folders() {
+        let (s, acct, _) = local_store();
+        let bills = create_folder(&s, acct, None, "Bills").unwrap();
+        let sub = create_folder(&s, acct, Some(bills), "2026").unwrap();
+        create_folder(&s, acct, None, "Work").unwrap();
+        assert!(rename_folder(&s, bills, "Work").is_err());
+        assert!(rename_folder(&s, bills, "a/b").is_err());
+        assert!(rename_folder(&s, bills, "  ").is_err());
+        rename_folder(&s, bills, "Bills").unwrap();
+        rename_folder(&s, bills, "bills").unwrap();
+        assert_eq!(s.folder(sub).unwrap().path, "bills/2026");
     }
 }

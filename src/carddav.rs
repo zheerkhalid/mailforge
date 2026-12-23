@@ -7,7 +7,7 @@
 //!
 //! Redirects are followed by hand (up to five) so that WebDAV methods keep
 //! their method and body; credentials are never sent after a redirect from
-//! `https` to plain `http`.
+//! `https` to plain `http`, or to another site.
 
 use base64::Engine as _;
 use quick_xml::events::Event;
@@ -469,7 +469,9 @@ impl CardDav {
                     let next = url
                         .join(loc.trim())
                         .map_err(|_| format!("The server redirected to an invalid address while {what}."))?;
-                    if url.scheme() == "https" && next.scheme() != "https" {
+                    // The password stays with the site it was entered for.
+                    let site = |u: &Url| u.host_str().map(|h| crate::html::site_of(h).unwrap_or_else(|| h.to_string()));
+                    if (url.scheme() == "https" && next.scheme() != "https") || site(&url) != site(&next) {
                         send_auth = false;
                     }
                     url = next;
@@ -1147,5 +1149,15 @@ mod tests {
         // Missing etags always refetch.
         let p = plan_sync(&s(&[("/a", "")]), &s(&[("/a", "")]));
         assert_eq!(p.fetch, vec!["/a"]);
+    }
+
+    #[test]
+    fn the_password_does_not_follow_a_redirect_to_another_site() {
+        let (other, seen) = serve(|_| (404, vec![], String::new()));
+        let target = other.replace("127.0.0.1", "localhost");
+        let (base, first) = serve(move |_| (302, vec![("Location".into(), format!("{target}/dav/"))], String::new()));
+        let _ = CardDav::new(&base, basic()).unwrap().discover();
+        assert!(first.lock().unwrap().iter().any(|r| r.header("Authorization") == Some(AUTH)));
+        assert!(seen.lock().unwrap().iter().all(|r| r.header("Authorization").is_none()));
     }
 }

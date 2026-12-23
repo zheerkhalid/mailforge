@@ -62,6 +62,8 @@ pub(crate) enum Modal {
     DeleteFolder(i64),
     EmptyFolder(i64),
     Snooze(Vec<i64>),
+    /// Pick when the message being written is sent.
+    SendAt,
     NewTag { ids: Vec<i64>, name: String },
     SaveSearch { name: String, query: String },
     Info { title: String, text: String },
@@ -166,7 +168,9 @@ const DEFAULT_WINDOW: egui::Vec2 = egui::Vec2::new(1360.0, 860.0);
 
 pub fn run(options: Options, icon: egui::IconData) -> eframe::Result<()> {
     let live = !options.demo && options.screenshot.is_none();
-    let saved = live.then(|| Settings::load(&crate::sys::app_dir())).and_then(|s| s.window);
+    let settings = live.then(|| Settings::load(&crate::sys::app_dir()));
+    let maximized = settings.as_ref().is_some_and(|s| s.maximized);
+    let saved = settings.and_then(|s| s.window).filter(|w| w.iter().all(|v| v.is_finite()) && w[2] >= 400.0 && w[3] >= 300.0);
     let size = saved.map(|w| vec2(w[2], w[3])).unwrap_or(DEFAULT_WINDOW);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if options.demo { "MailForge (demo)" } else { "MailForge" })
@@ -175,7 +179,7 @@ pub fn run(options: Options, icon: egui::IconData) -> eframe::Result<()> {
         .with_icon(icon.clone())
         .with_drag_and_drop(true);
     if let Some(w) = saved {
-        viewport = viewport.with_position(egui::pos2(w[0], w[1]));
+        viewport = viewport.with_position(egui::pos2(w[0], w[1])).with_maximized(maximized);
     }
     if options.start_hidden && live {
         viewport = viewport.with_visible(false);
@@ -213,9 +217,19 @@ impl App {
             let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
             ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
         });
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            match cc.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+                _ => 0,
+            }
+        };
+        if !crate::sys::window_on_screen(hwnd) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(60.0, 60.0)));
+        }
         let wake: crate::sync::Waker = {
             let ctx = ctx.clone();
-            Arc::new(move || ctx.request_repaint())
+            Arc::new(move || crate::desktop::wake_window(hwnd, || ctx.request_repaint()))
         };
         let (tx, events) = channel();
         let accounts = store.accounts();
@@ -224,19 +238,12 @@ impl App {
             e.start(&accounts);
             e
         });
-        let hwnd = {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            match cc.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-                _ => 0,
-            }
-        };
         let (desktop_tx, desktop_rx) = channel();
         let (toast_tx, toast_rx) = channel();
         let live = !demo;
         let desktop = if live && hwnd != 0 {
             let ctx = ctx.clone();
-            crate::desktop::Desktop::start(hwnd, desktop_tx.clone(), Box::new(move || ctx.request_repaint()))
+            crate::desktop::Desktop::start(hwnd, desktop_tx.clone(), Box::new(move || crate::desktop::wake_window(hwnd, || ctx.request_repaint())))
         } else {
             None
         };
@@ -251,7 +258,7 @@ impl App {
             }
             let _ = crate::notify::register_aumid(&exe, Some(&icon_png));
             let ctx = ctx.clone();
-            crate::notify::Notifier::new(toast_tx.clone(), Box::new(move || ctx.request_repaint()))
+            crate::notify::Notifier::new(toast_tx.clone(), Box::new(move || crate::desktop::wake_window(hwnd, || ctx.request_repaint())))
         } else {
             None
         };
@@ -312,6 +319,9 @@ impl App {
             pending_attach: Vec::new(),
             pending_template: None,
         };
+        if live {
+            std::thread::spawn(super::reader::clean_opened_attachments_now);
+        }
         app.refresh_folders();
         if app.accounts.is_empty() && !demo {
             app.page = Page::Setup;
@@ -409,16 +419,10 @@ impl App {
                 continue;
             };
             if threads && row.count > 1 {
-                // Only the messages of the conversation in the current folder view.
-                for m in self.store.thread(row.thread_id) {
-                    let same_place = match &self.view {
-                        View::Folder(f) => m.folder_id == *f,
-                        _ => self.folder(m.folder_id).is_some_and(|f| !matches!(f.role, Role::Sent | Role::Drafts)) || m.id == row.id,
-                    };
-                    if same_place {
-                        ids.push(m.id);
-                    }
-                }
+                // Archiving in the Inbox must leave copies in Archive, Sent or
+                // All Mail alone.
+                ids.extend(self.store.thread_in_view(&self.view, row.thread_id));
+                ids.push(row.id);
             } else {
                 ids.push(*id);
             }
@@ -591,7 +595,7 @@ impl App {
 
     pub(crate) fn do_snooze(&mut self, ids: &[i64], until: i64) {
         match crate::actions::snooze(&self.store, ids, until) {
-            Ok(()) => self.toast(format!("Snoozed until {}", crate::util::long_date(until, crate::sys::local_utc_offset()))),
+            Ok(()) => self.toast(format!("Snoozed until {}", crate::util::long_date(until, crate::sys::utc_offset_at(until)))),
             Err(e) => self.error(e),
         }
         self.after_change(true);
@@ -602,7 +606,8 @@ impl App {
             Undo::Send(id) => match crate::sync::cancel_send(&self.store, id) {
                 Some(draft) if draft > 0 => {
                     if let Some(d) = crate::sync::load_draft(&self.store, draft) {
-                        self.composer = Some(Composer::from_draft(self, d, draft));
+                        let c = Composer::from_draft(self, d, draft);
+                        self.open_composer(c);
                         self.toast("Sending cancelled. The message is open again.");
                     }
                 }
@@ -634,7 +639,25 @@ impl App {
             return;
         }
         let account = self.current_account().unwrap_or(self.accounts[0].id);
-        self.composer = Some(Composer::new(self, account));
+        let c = Composer::new(self, account);
+        self.open_composer(c);
+    }
+
+    /// Shows a composer. A message that was still being written is saved to
+    /// Drafts first, never thrown away.
+    pub(crate) fn open_composer(&mut self, c: Composer) {
+        if let Some(mut old) = self.composer.take() {
+            let written = old.dirty;
+            if let Err(e) = old.save_now(&self.store) {
+                self.composer = Some(old);
+                self.error(format!("The message you were writing could not be saved, so it stays open: {e}"));
+                return;
+            }
+            if written {
+                self.toast("The message you were writing is in Drafts");
+            }
+        }
+        self.composer = Some(c);
         self.page = Page::Mail;
     }
 
@@ -739,6 +762,8 @@ impl App {
                     s.error = Some(message);
                     s.auth_error = auth;
                     s.progress = None;
+                    // Nothing is being checked any more.
+                    s.text.clear();
                 }
                 Event::BodyReady { id } => {
                     self.body_loaded(id);
@@ -756,8 +781,16 @@ impl App {
                     }
                     refresh = true;
                 }
-                Event::SendFailed { subject, message, .. } => {
-                    self.error(format!("Could not send \"{subject}\": {message}"));
+                Event::Notice { message } => {
+                    self.error(message);
+                    refresh = true;
+                }
+                Event::SendFailed { subject, message, retry, .. } => {
+                    if retry {
+                        self.toast(format!("\"{subject}\" is not sent yet: {message}. MailForge keeps trying."));
+                    } else {
+                        self.error(format!("Could not send \"{subject}\": {message}"));
+                    }
                     refresh = true;
                 }
                 Event::SendUnsure { outbox, subject } => {
@@ -816,16 +849,32 @@ impl App {
             return;
         }
         let Some(n) = &self.notifier else { return };
-        let mut shown = 0;
-        for id in ids.iter().rev() {
-            let Some(s) = self.store.summary(*id) else { continue };
-            if self.settings.notify_contacts_only && crate::contacts::find_by_email(&self.store, &s.from_addr).is_none() {
-                continue;
-            }
+        let news: Vec<Summary> = ids
+            .iter()
+            .rev()
+            .filter_map(|id| self.store.summary(*id))
+            .filter(|s| !self.settings.notify_contacts_only || crate::contacts::find_by_email(&self.store, &s.from_addr).is_some())
+            .collect();
+        if news.is_empty() {
+            return;
+        }
+        if self.locked {
+            // Locked: who writes and what about is nobody else's business.
+            let _ = n.show(&crate::notify::Toast {
+                title: plural(news.len(), "new message", "new messages"),
+                body: "MailForge is locked.".into(),
+                tag: "locked".into(),
+                actions: vec![],
+            });
+            crate::desktop::flash_taskbar(self.hwnd);
+            return;
+        }
+        for (shown, s) in news.iter().enumerate() {
+            let id = s.id;
             if shown == 3 {
-                let more = ids.len() - 3;
+                let more = news.len() - 3;
                 let _ = n.show(&crate::notify::Toast {
-                    title: format!("{more} more new messages"),
+                    title: plural(more, "more new message", "more new messages"),
                     body: self.account(account).map(|a| a.name.clone()).unwrap_or_default(),
                     tag: "more".into(),
                     actions: vec![],
@@ -838,7 +887,6 @@ impl App {
                 tag: id.to_string(),
                 actions: vec![("Mark as read".into(), format!("read:{id}")), ("Archive".into(), format!("archive:{id}")), ("Delete".into(), format!("delete:{id}"))],
             });
-            shown += 1;
         }
         if let Some(d) = &self.desktop {
             let _ = d;
@@ -849,6 +897,10 @@ impl App {
     fn toast_action(&mut self, ctx: &egui::Context, arg: &str) {
         let (what, id) = arg.split_once(':').unwrap_or((arg, ""));
         let id: i64 = id.parse().unwrap_or(0);
+        if self.locked && what != "open" {
+            crate::desktop::show_and_focus(self.hwnd);
+            return;
+        }
         match what {
             "open" if id > 0 => {
                 crate::desktop::show_and_focus(self.hwnd);
@@ -863,19 +915,27 @@ impl App {
             }
             "open" => crate::desktop::show_and_focus(self.hwnd),
             "read" => {
-                let _ = crate::actions::mark_read(&self.store, &[id], true);
-                self.after_change(false);
+                let r = crate::actions::mark_read(&self.store, &[id], true);
+                self.toast_done(r);
             }
             "archive" => {
-                let _ = crate::actions::archive(&self.store, &[id]);
-                self.after_change(false);
+                let r = crate::actions::archive(&self.store, &[id]);
+                self.toast_done(r);
             }
             "delete" => {
-                let _ = crate::actions::delete(&self.store, &[id]);
-                self.after_change(false);
+                let r = crate::actions::delete(&self.store, &[id]);
+                self.toast_done(r);
             }
             _ => {}
         }
+    }
+
+    /// After a button in a notification.
+    fn toast_done(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            self.error(e);
+        }
+        self.after_change(false);
     }
 
     // ------------------------------------------------------------------ keyboard
@@ -893,7 +953,7 @@ impl App {
         let plain = |k: Key| !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let shift = |k: Key| !typing && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
 
-        if cmd(Key::N) {
+        if cmd(Key::N) || (self.composer.is_none() && plain(Key::N)) {
             self.compose_new();
         }
         if cmd(Key::Comma) {
@@ -1010,14 +1070,14 @@ impl App {
     pub(crate) fn reply(&mut self, all: bool) {
         let Some(id) = self.reader.focused.or_else(|| self.selected.first().copied()) else { return };
         if let Some(c) = Composer::reply(self, id, all) {
-            self.composer = Some(c);
+            self.open_composer(c);
         }
     }
 
     pub(crate) fn forward(&mut self) {
         let Some(id) = self.reader.focused.or_else(|| self.selected.first().copied()) else { return };
         if let Some(c) = Composer::forward(self, id) {
-            self.composer = Some(c);
+            self.open_composer(c);
         }
     }
 
@@ -1260,12 +1320,13 @@ impl App {
                 ui.label(RichText::new("Enter your MailForge password to continue.").color(p.muted));
                 ui.add_space(12.0);
                 let r = ui.add_sized(vec2(280.0, 34.0), egui::TextEdit::singleline(&mut self.unlock_text).password(true).hint_text("Password"));
+                // Looked at before the field takes the focus back.
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 r.request_focus();
                 if !self.unlock_error.is_empty() {
                     ui.label(RichText::new(&self.unlock_error).color(p.danger));
                 }
                 ui.add_space(8.0);
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if widgets::primary_button(ui, "Unlock", true).clicked() || enter {
                     let now = crate::util::now_ms() as u64;
                     match self.lock.try_unlock(&self.unlock_text, &self.settings.lock_hash, now) {
@@ -1340,6 +1401,15 @@ impl App {
             "compose" => {
                 open(self, "Q3 launch plan");
                 self.reply(true);
+            }
+            "send-later" => {
+                open(self, "Q3 launch plan");
+                self.reply(true);
+                self.modal = Some(Modal::SendAt);
+            }
+            "snooze" => {
+                open(self, "Q3 launch plan");
+                self.modal = Some(Modal::Snooze(self.action_ids()));
             }
             "settings" => self.page = Page::Settings,
             "contacts" => {
@@ -1417,6 +1487,26 @@ impl App {
         }
     }
 
+    /// Keeps the window's place and size for the next start.
+    fn remember_window(&mut self, ctx: &egui::Context) {
+        if self.demo || !crate::desktop::is_visible(self.hwnd) {
+            return;
+        }
+        let v = ctx.input(|i| i.viewport().clone());
+        if v.minimized == Some(true) || v.fullscreen == Some(true) {
+            return;
+        }
+        self.settings.maximized = v.maximized == Some(true);
+        if self.settings.maximized {
+            return;
+        }
+        if let (Some(outer), Some(inner)) = (v.outer_rect, v.inner_rect) {
+            if inner.width() >= 400.0 && inner.height() >= 300.0 {
+                self.settings.window = Some([outer.min.x, outer.min.y, inner.width(), inner.height()]);
+            }
+        }
+    }
+
     pub(crate) fn save_settings(&mut self) {
         if !self.demo {
             if let Err(e) = self.settings.save(&self.store.dir) {
@@ -1436,6 +1526,7 @@ pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::desktop::frame_started();
         self.overlay = false;
         self.web.begin_frame();
         if self.first_frame {
@@ -1451,6 +1542,8 @@ impl eframe::App for App {
         self.web_events();
         self.auto_lock(ctx);
         self.periodic();
+        self.poll_job();
+        self.remember_window(ctx);
         if self.view_name.is_some() && !self.list.is_empty() || (self.view_name.is_some() && self.shot.as_ref().is_some_and(|s| s.frames > 2)) {
             self.apply_view_name();
         }
@@ -1503,7 +1596,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(c) = &mut self.composer {
-            c.save_now(&self.store);
+            if let Err(e) = c.save_now(&self.store) {
+                crate::sys::message_box("MailForge", &format!("The message you were writing could not be saved.\n\n{e}"));
+            }
         }
         if !self.demo {
             let _ = self.settings.save(&self.store.dir);

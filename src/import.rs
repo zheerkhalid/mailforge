@@ -285,17 +285,18 @@ pub fn read_eml_file(path: &Path) -> Result<ImportedMessage, String> {
 /// Reads every `*.eml` file under `dir`, recursively, in name order.
 ///
 /// Subfolders become folder path components (files directly in `dir` get an
-/// empty folder). Other files are ignored. Returns the number imported.
+/// empty folder). Other files are ignored. Returns the number imported and
+/// the number of files that were empty or could not be read.
 pub fn read_eml_folder(
     dir: &Path,
     f: &mut dyn FnMut(ImportedMessage) -> Result<(), String>,
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a folder.", dir.display()));
     }
-    let mut count = 0;
-    eml_walk(dir, &mut Vec::new(), f, &mut count)?;
-    Ok(count)
+    let (mut count, mut skipped) = (0, 0);
+    eml_walk(dir, &mut Vec::new(), f, &mut count, &mut skipped)?;
+    Ok((count, skipped))
 }
 
 fn eml_walk(
@@ -303,15 +304,20 @@ fn eml_walk(
     folder: &mut Vec<String>,
     f: &mut dyn FnMut(ImportedMessage) -> Result<(), String>,
     count: &mut usize,
+    skipped: &mut usize,
 ) -> Result<(), String> {
     for (path, is_dir) in sorted_entries(dir)? {
         let name = file_name(&path);
         if is_dir {
             folder.push(name);
-            eml_walk(&path, folder, f, count)?;
+            eml_walk(&path, folder, f, count, skipped)?;
             folder.pop();
         } else if has_extension(&path, "eml") {
-            let mut msg = read_eml_file(&path)?;
+            // An empty or locked file must not end the import of the rest.
+            let Ok(mut msg) = read_eml_file(&path) else {
+                *skipped += 1;
+                continue;
+            };
             msg.folder = folder.clone();
             f(msg)?;
             *count += 1;
@@ -980,7 +986,7 @@ Body.
             Ok(())
         })
         .unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(n, (3, 0));
         assert!(got.contains(&(String::new(), "Subject: a\n\nA\n".into())));
         assert!(got.contains(&("Archive".into(), "Subject: b\n\nB\n".into())));
         assert!(got.contains(&("Archive/2026".into(), "Subject: c\n\nC\n".into())));

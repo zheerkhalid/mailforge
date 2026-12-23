@@ -58,7 +58,7 @@ pub fn run() -> Result<Vec<String>, String> {
     let lunch = store.list(&View::Folder(inbox.id), Default::default(), false, 10).into_iter().find(|s| s.subject.starts_with("Lunch")).ok_or("message missing")?;
     crate::actions::mark_read(&store, &[lunch.id], true)?;
     crate::actions::archive(&store, &[lunch.id])?;
-    crate::sync::replay_ops(&store, &mut c, &a).map_err(|e| e.message)?;
+    crate::sync::replay_ops(&store, &mut c, &a, &|_| {}).map_err(|e| e.message)?;
     check(srv.messages(ALICE, "Archive").len() == 1 && srv.messages(ALICE, "INBOX").len() == 1, "archive reached the server", &mut log)?;
     check(srv.messages(ALICE, "Archive")[0].flags.iter().any(|f| f == "\\Seen"), "read flag reached the server", &mut log)?;
 
@@ -74,7 +74,7 @@ pub fn run() -> Result<Vec<String>, String> {
     check(events.iter().any(|e| matches!(e, crate::sync::Event::Sent { .. })), "message sent through SMTP", &mut log)?;
     check(srv.sent().iter().any(|e| e.to.iter().any(|r| r == BOB)), "server received it for bob@example.test", &mut log)?;
     check(srv.messages(BOB, "INBOX").len() == 1, "delivered to the recipient's Inbox", &mut log)?;
-    crate::sync::replay_ops(&store, &mut c, &a).map_err(|e| e.message)?;
+    crate::sync::replay_ops(&store, &mut c, &a, &|_| {}).map_err(|e| e.message)?;
     check(srv.messages(ALICE, "Sent").len() == 1, "copy saved in Sent", &mut log)?;
     c.logout();
 

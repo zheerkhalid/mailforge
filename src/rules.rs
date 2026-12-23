@@ -206,6 +206,25 @@ impl Facts {
     }
 }
 
+/// The facts of a stored message. When only its headers were downloaded,
+/// what the list shows (sender, recipients, subject, size) is used.
+pub fn facts_of(store: &Store, s: &store::Summary, raw: &[u8]) -> Facts {
+    if !raw.is_empty() {
+        return Facts::of(raw, s.size);
+    }
+    let cc = store.message(s.id).map(|m| m.cc_text).unwrap_or_default();
+    Facts {
+        from: format!("{} <{}>", s.from_name, s.from_addr),
+        recipients: format!("{}, {cc}", s.to_text),
+        subject: s.subject.clone(),
+        body: String::new(),
+        list_id: String::new(),
+        headers: Vec::new(),
+        has_attachment: s.has_attach,
+        size: s.size,
+    }
+}
+
 fn text_matches(hay: &str, op: Op, value: &str) -> bool {
     let h = crate::search::normalize(hay);
     let v = crate::search::normalize(value.trim());
@@ -264,65 +283,55 @@ pub fn apply_new(store: &Store, account: &Account, ids: &[i64]) -> Vec<i64> {
         }
         let raw = store.raw(*id).unwrap_or_default();
         // Junk: the server's verdict (Junk flag) or our filter.
-        if s.flags & store::NOTJUNK == 0 && !raw.is_empty() {
+        if s.flags & store::NOTJUNK == 0 {
             let known = store.is_remote_allowed(&s.from_addr) || store.conn.query_row("SELECT 1 FROM contact_emails WHERE email=?", [&s.from_addr], |_| Ok(())).is_ok();
-            let filter = if known { None } else { crate::junk::score(store, &raw) };
+            let filter = if known || raw.is_empty() { None } else { crate::junk::score(store, &raw) };
             if s.flags & store::JUNK != 0 || filter.is_some_and(|p| p > crate::junk::THRESHOLD) {
                 let _ = crate::actions::mark_junk(store, &[*id], true);
                 continue;
             }
         }
-        let facts = Facts::of(&raw, s.size);
-        let mut moved = false;
+        let facts = facts_of(store, &s, &raw);
+        let mut todo = Vec::new();
         for r in all.iter().filter(|r| r.enabled && r.account.is_none_or(|a| a == account.id)) {
             if !rule_matches(r, &facts) {
                 continue;
             }
-            moved |= run_actions(store, &r.actions, &[*id]);
+            todo.extend(r.actions.iter().cloned());
             if r.stop {
                 break;
             }
         }
-        if !moved {
+        if !run_actions(store, &todo, &[*id]) {
             kept.push(*id);
         }
     }
     kept
 }
 
-/// Runs actions; returns true when the messages left their folder.
+/// Runs actions; returns true when the messages left their folder. Marks
+/// and tags come first, whatever the order: once a message is on its way to
+/// another folder they would no longer reach it.
 pub fn run_actions(store: &Store, actions: &[Action], ids: &[i64]) -> bool {
-    let mut moved = false;
-    for a in actions {
-        let r = match a {
-            Action::MoveTo(f) => {
-                moved = true;
-                crate::actions::move_to(store, ids, *f)
-            }
+    let place = |id: &i64| store.conn.query_row("SELECT folder_id, hidden FROM messages WHERE id=?", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).ok();
+    let before: Vec<_> = ids.iter().map(place).collect();
+    let moves = |a: &&Action| matches!(a, Action::MoveTo(_) | Action::Delete | Action::Junk | Action::Archive);
+    for a in actions.iter().filter(|a| !moves(a)).chain(actions.iter().filter(moves)) {
+        let _ = match a {
+            Action::MoveTo(f) => crate::actions::move_to(store, ids, *f),
             Action::MarkRead => crate::actions::mark_read(store, ids, true),
             Action::Star => crate::actions::star(store, ids, true),
             Action::Tag(t) => crate::actions::set_tag(store, ids, t, true),
-            Action::Delete => {
-                moved = true;
-                crate::actions::delete(store, ids)
-            }
-            Action::Junk => {
-                moved = true;
-                crate::actions::mark_junk(store, ids, true)
-            }
-            Action::Archive => {
-                moved = true;
-                crate::actions::archive(store, ids)
-            }
+            Action::Delete => crate::actions::delete(store, ids),
+            Action::Junk => crate::actions::mark_junk(store, ids, true),
+            Action::Archive => crate::actions::archive(store, ids),
         };
-        if r.is_err() {
-            continue;
-        }
-        if moved {
-            break;
+        // The first move that worked decides.
+        if moves(&a) && ids.iter().map(place).ne(before.iter().copied()) {
+            return true;
         }
     }
-    moved
+    false
 }
 
 /// Runs one rule over a folder now; returns how many messages matched.
@@ -331,7 +340,7 @@ pub fn run_on_folder(store: &Store, rule: &Rule, folder: i64) -> usize {
     for id in store.folder_message_ids(folder) {
         let Some(s) = store.summary(id) else { continue };
         let raw = store.raw(id).unwrap_or_default();
-        if rule_matches(rule, &Facts::of(&raw, s.size)) {
+        if rule_matches(rule, &facts_of(store, &s, &raw)) {
             run_actions(store, &rule.actions, &[id]);
             n += 1;
         }
@@ -393,5 +402,27 @@ mod tests {
         assert!(m1.seen());
         assert_eq!(s.summary(n3).unwrap().folder_id, s.folder_by_role(a.id, Role::Trash).unwrap().id, "blocked sender goes to Trash");
         assert_eq!(rules(&s).len(), 1);
+    }
+
+    #[test]
+    fn every_matching_rule_counts_and_header_only_mail_is_sorted_too() {
+        let s = Store::open_temp("rules2").unwrap();
+        let mut a = Account { name: "L".into(), kind: Kind::Local, identities: vec![Identity { email: "me@example.test".into(), ..Default::default() }], ..Default::default() };
+        s.save_account(&mut a).unwrap();
+        let inbox = crate::actions::local_folder(&s, a.id, Role::Inbox).unwrap();
+        let shop = crate::actions::create_folder(&s, a.id, None, "Shop").unwrap();
+        let from = |v: &str| vec![Condition { field: Field::From, op: Op::Contains, value: v.into() }];
+        // The move comes first, the star belongs to a later rule.
+        save_rule(&s, &mut Rule { name: "Move".into(), conditions: from("shop.example"), actions: vec![Action::MoveTo(shop)], ..Default::default() }).unwrap();
+        save_rule(&s, &mut Rule { name: "Read".into(), conditions: from("shop.example"), actions: vec![Action::MarkRead], ..Default::default() }).unwrap();
+        // This folder does not exist: the message stays and is still news.
+        save_rule(&s, &mut Rule { name: "Gone".into(), conditions: from("bob@"), actions: vec![Action::MoveTo(9999)], ..Default::default() }).unwrap();
+        let ins = |uid: i64, raw: &str, full| s.insert_message(&store::NewMessage { account_id: a.id, folder_id: inbox, uid, flags: 0, keywords: &[], size: 0, internal_date: 0, modseq: 0, raw: raw.as_bytes(), full }).unwrap().0;
+        let headers_only = ins(1, "From: Shop <news@shop.example>\r\nSubject: sale\r\n\r\n", false);
+        let bob = ins(2, "From: bob@example.test\r\nSubject: hi\r\n\r\nx\r\n", true);
+        assert_eq!(apply_new(&s, &a, &[headers_only, bob]), vec![bob]);
+        let m = s.summary(headers_only).unwrap();
+        assert_eq!(m.folder_id, shop);
+        assert!(m.seen());
     }
 }

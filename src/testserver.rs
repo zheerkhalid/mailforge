@@ -206,6 +206,8 @@ struct State {
     users: BTreeMap<String, User>,
     sent: Vec<SmtpEnvelope>,
     imap_log: Vec<String>,
+    /// Command lines containing one of these are answered with NO.
+    refuse: Vec<String>,
     next_uidvalidity: u32,
     next_mbox_id: u64,
     /// Bumped after anything changes, so IDLE sessions know to look.
@@ -463,6 +465,16 @@ impl FakeServer {
     /// Every message received over SMTP, oldest first.
     pub fn sent(&self) -> Vec<SmtpEnvelope> {
         self.shared.lock().sent.clone()
+    }
+
+    /// From now on, every IMAP command line that contains `text` is refused.
+    pub fn refuse(&self, text: &str) {
+        self.shared.lock().refuse.push(text.to_string());
+    }
+
+    /// Takes back every [`FakeServer::refuse`].
+    pub fn refuse_nothing(&self) {
+        self.shared.lock().refuse.clear();
     }
 
     /// Every IMAP command line received (tag and command; literals appear
@@ -2062,7 +2074,14 @@ impl Imap {
             cmd.as_str(),
             "CAPABILITY" | "NOOP" | "LOGOUT" | "ID" | "LOGIN" | "AUTHENTICATE" | "STARTTLS"
         );
-        let done = if !pre_auth && self.user.is_none() {
+        let refused = {
+            let st = lock(&self.sh.state);
+            let line = st.imap_log.last().cloned().unwrap_or_default();
+            st.refuse.iter().any(|t| line.contains(t))
+        };
+        let done = if refused {
+            Done::No("refused by the test".into())
+        } else if !pre_auth && self.user.is_none() {
             bad("Not authenticated")
         } else if needs_sel && self.sel.is_none() {
             bad("No mailbox selected")

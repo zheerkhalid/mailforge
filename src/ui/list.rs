@@ -116,27 +116,26 @@ impl App {
         let snippets = self.settings.snippets && !compact;
         let row_h = if compact { 44.0 } else if snippets { 78.0 } else { 58.0 };
         let total = self.list.len();
-        let offset = crate::sys::local_utc_offset();
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut context: Option<usize> = None;
         let scroll_to = self.scroll_to_cursor.then_some(self.cursor).flatten();
         self.scroll_to_cursor = false;
         let unified = !matches!(self.view, View::Folder(_));
         let tags: Vec<(String, String, u32)> = self.store.tags();
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(i) = scroll_to {
-            let top = i as f32 * row_h;
-            let _ = top;
-        }
-        area = area.id_salt("list");
-        let out = area.show_rows(ui, row_h, total, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+        // Rows touch: the scroll area must count without gaps between them.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut more = false;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("list").show_rows(ui, row_h, total, |ui, range| {
+            if let Some(i) = scroll_to {
+                // The row may be far outside the part that is drawn.
+                let top = ui.max_rect().top() + (i as f32 - range.start as f32) * row_h;
+                ui.scroll_to_rect(Rect::from_min_size(egui::pos2(ui.max_rect().left(), top), vec2(1.0, row_h)), None);
+            }
+            // Load more when scrolled to the end.
+            more = range.end >= total && total >= self.list_limit;
             for i in range {
                 let Some(s) = self.list.get(i).cloned() else { continue };
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
-                if scroll_to == Some(i) {
-                    ui.scroll_to_rect(rect, None);
-                }
                 let selected = self.selected.contains(&s.id);
                 let unread = s.unread > 0 || !s.seen();
                 let fill = if selected { p.selected } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
@@ -162,7 +161,7 @@ impl App {
                 let right = rect.right() - 12.0;
                 // Line 1: sender, count, date.
                 let y1 = rect.top() + if compact { 13.0 } else { 15.0 };
-                let date = date_label(s.date, offset);
+                let date = date_label(s.date, crate::sys::utc_offset_at(s.date));
                 let date_w = 70.0;
                 ui.painter().text(egui::pos2(right, y1), Align2::RIGHT_CENTER, &date, if unread { semibold(12.5) } else { regular(12.5) }, if unread { p.accent } else { p.faint });
                 let mut sender = s.sender().to_string();
@@ -231,7 +230,7 @@ impl App {
                     }
                 }
                 if s.snooze_until > 0 {
-                    ui.painter().text(egui::pos2(right, rect.bottom() - 10.0), Align2::RIGHT_CENTER, format!("{} {}", Icon::SNOOZE.glyph(), date_label(s.snooze_until, offset)), regular(11.0), p.warn);
+                    ui.painter().text(egui::pos2(right, rect.bottom() - 10.0), Align2::RIGHT_CENTER, format!("{} {}", Icon::SNOOZE.glyph(), date_label(s.snooze_until, crate::sys::utc_offset_at(s.snooze_until))), regular(11.0), p.warn);
                 }
                 // Interaction.
                 if resp.drag_started() {
@@ -260,7 +259,11 @@ impl App {
                 });
             }
         });
-        let _ = out;
+        if more {
+            self.list_limit += 500;
+            self.list_dirty = true;
+            ui.ctx().request_repaint();
+        }
         if let Some(i) = context {
             if !self.selected.contains(&self.list[i].id) {
                 self.selected = vec![self.list[i].id];
@@ -288,15 +291,6 @@ impl App {
                 self.select_row(i);
             }
         }
-        // Load more when scrolled to the end.
-        if total >= self.list_limit {
-            ui.horizontal(|ui| {
-                if ui.link("Show more messages").clicked() {
-                    self.list_limit += 500;
-                    self.list_dirty = true;
-                }
-            });
-        }
     }
 
     /// The right-click menu of the list (and the reader's "More" menu).
@@ -318,7 +312,7 @@ impl App {
         if one && ui.button(Icon::SEND.with("Redirect…")).on_hover_text("Send the message unchanged to someone else").clicked() {
             if let Some(id) = self.selected.first().copied() {
                 if let Some(c) = super::composer::Composer::redirect(self, id) {
-                    self.composer = Some(c);
+                    self.open_composer(c);
                 }
             }
             ui.close_menu();

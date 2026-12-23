@@ -90,10 +90,9 @@ pub fn is_registered() -> bool {
 /// Opens Settings > Default apps, on MailForge's own page where Windows
 /// supports that (Windows 11), so the user can choose it for email.
 pub fn open_default_apps_settings() -> Result<(), String> {
-    crate::sys::open_url(&format!(
-        "ms-settings:defaultapps?registeredAppUser={APP_NAME}"
-    ))
-    .or_else(|_| crate::sys::open_url("ms-settings:defaultapps"))
+    // Not open_url: that only passes on web and mailto links.
+    crate::sys::shell_execute("open", &format!("ms-settings:defaultapps?registeredAppUser={APP_NAME}"), "")
+        .or_else(|_| crate::sys::shell_execute("open", "ms-settings:defaultapps", ""))
 }
 
 // --------------------------------------------------------------------------------------

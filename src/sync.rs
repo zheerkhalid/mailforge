@@ -31,7 +31,11 @@ pub enum Event {
     BodyReady { id: i64 },
     BodyFailed { id: i64, message: String },
     Sent { outbox: i64, subject: String },
-    SendFailed { outbox: i64, subject: String, message: String },
+    /// A message could not be sent. With `retry`, it stays in the outbox and
+    /// is tried again by itself.
+    SendFailed { outbox: i64, subject: String, message: String, retry: bool },
+    /// Something the server refused and what was done instead.
+    Notice { message: String },
     /// A message may or may not have been sent (the connection broke at the
     /// end, or MailForge stopped while sending it) and was not found in Sent:
     /// the user must decide whether to send it again.
@@ -83,22 +87,24 @@ pub struct SyncError {
     pub auth: bool,
     /// Network trouble: try again later.
     pub transient: bool,
+    /// The server answered "no" to this one request; the connection still works.
+    pub refused: bool,
 }
 
 impl From<imap::Error> for SyncError {
     fn from(e: imap::Error) -> Self {
-        SyncError { auth: e.kind == ErrorKind::Auth, transient: matches!(e.kind, ErrorKind::Io), message: e.message }
+        SyncError { auth: e.kind == ErrorKind::Auth, transient: matches!(e.kind, ErrorKind::Io), refused: e.kind == ErrorKind::Refused, message: e.message }
     }
 }
 
 impl From<String> for SyncError {
     fn from(message: String) -> Self {
-        SyncError { message, auth: false, transient: false }
+        SyncError { message, auth: false, transient: false, refused: false }
     }
 }
 
 fn auth_error(message: impl Into<String>) -> SyncError {
-    SyncError { message: message.into(), auth: true, transient: false }
+    SyncError { message: message.into(), auth: true, transient: false, refused: false }
 }
 
 /// A current access token, refreshed when it is about to expire.
@@ -123,7 +129,7 @@ pub fn oauth_access_token(store: &Store, account: &Account) -> Result<String, Sy
             if lower.contains("invalid_grant") || lower.contains("unauthorized") || lower.contains("revoked") {
                 Err(auth_error(format!("Sign in again: {e}")))
             } else {
-                Err(SyncError { message: e, auth: false, transient: true })
+                Err(SyncError { message: e, auth: false, transient: true, refused: false })
             }
         }
     }
@@ -278,6 +284,8 @@ pub struct FolderResult {
     pub new_ids: Vec<i64>,
     /// Anything changed (flags, expunges, new mail).
     pub changed: bool,
+    /// Older mail was still being downloaded: the new messages are not news.
+    pub backfill: bool,
 }
 
 fn apply_flags(store: &Store, folder_id: i64, by_uid: &HashMap<i64, (i64, i64)>, f: &Fetch) -> bool {
@@ -298,9 +306,47 @@ fn apply_flags(store: &Store, folder_id: i64, by_uid: &HashMap<i64, (i64, i64)>,
 /// The largest message downloaded whole, in bytes (`None`: no limit).
 fn size_limit(account: &Account) -> Option<i64> {
     match account.sync.download {
-        Download::All => None,
+        // Bigger than the program can read: only the headers.
+        Download::All => Some(crate::mime::MAX_PARSE as i64),
         Download::UpTo(kb) => Some(kb as i64 * 1024),
         Download::HeadersOnly => Some(-1),
+    }
+}
+
+/// Where a folder's completed first download is noted: the value is the
+/// "days" setting it was completed with (0: everything).
+fn complete_key(folder: i64) -> String {
+    format!("complete:{folder}")
+}
+
+/// Whether older mail of this folder may still be missing here: the first
+/// download was interrupted (it runs newest first), or the user now wants
+/// more days than before.
+fn needs_backfill(store: &Store, account: &Account, folder: i64) -> bool {
+    match store.get_meta(&complete_key(folder)).and_then(|v| v.parse::<u32>().ok()) {
+        None => true,
+        Some(0) => false,
+        Some(done) => account.sync.days == 0 || account.sync.days > done,
+    }
+}
+
+/// Fetches messages; if the server refuses the whole set, one by one,
+/// leaving out those it cannot deliver.
+fn fetch_or_skip(client: &mut Client, uids: &[u32], items: &str) -> Result<Vec<Fetch>, SyncError> {
+    match client.uid_fetch(&imap::make_set(uids), items) {
+        Ok(v) => Ok(v),
+        Err(e) if e.kind == ErrorKind::Refused => {
+            let mut out = Vec::new();
+            for uid in uids {
+                match client.uid_fetch(&uid.to_string(), items) {
+                    Ok(v) => out.extend(v),
+                    Err(e) if e.kind == ErrorKind::Refused => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(out)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -310,8 +356,14 @@ const CHUNK: i64 = 2000;
 
 pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder: &Folder, report: &dyn Fn(Event)) -> Result<FolderResult, SyncError> {
     let mut result = FolderResult::default();
+    sync_folder_into(store, client, account, folder, report, &mut result)?;
+    Ok(result)
+}
+
+/// Like [`sync_folder`], but what was done before an error is in `result`.
+fn sync_folder_into(store: &Store, client: &mut Client, account: &Account, folder: &Folder, report: &dyn Fn(Event), result: &mut FolderResult) -> Result<(), SyncError> {
     if folder.noselect {
-        return Ok(result);
+        return Ok(());
     }
     let raw = raw_name(store, folder);
     let known = folder.uidvalidity > 0;
@@ -321,8 +373,18 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
     if known && sel.uidvalidity as i64 != folder.uidvalidity {
         // The server renumbered the folder: start over.
         store.reset_folder(folder.id)?;
+        // Changes still queued for the old numbers would hit other messages.
+        let _ = store.conn.execute(
+            "DELETE FROM ops WHERE account_id=?1 AND kind IN ('flags','move','expunge') AND json_extract(data, '$.folder')=?2",
+            rusqlite::params![account.id, folder.id],
+        );
+        store.conn.execute("DELETE FROM meta WHERE key=?", [complete_key(folder.id)]).map_err(|e| e.to_string())?;
         reset = true;
         result.changed = true;
+    }
+    if !known || reset {
+        // Noted at once: a download that is interrupted goes on from here.
+        store.update_folder_state(folder.id, sel.uidvalidity as i64, 0, 0)?;
     }
     let local = store.uid_map(folder.id);
     let by_uid: HashMap<i64, (i64, i64)> = local.iter().map(|(uid, id, flags)| (*uid, (*id, *flags))).collect();
@@ -376,10 +438,18 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
 
     // 2. New messages.
     let max = store.max_uid(folder.id);
-    if sel.exists > 0 && (sel.uidnext == 0 || sel.uidnext as i64 > max + 1) {
+    let backfill = needs_backfill(store, account, folder.id);
+    result.backfill = backfill;
+    if sel.exists > 0 && (backfill || sel.uidnext == 0 || sel.uidnext as i64 > max + 1) {
         // The new UIDs first (4 bytes each), then their details slice by
         // slice, newest first, so a huge folder never sits in memory at once.
-        let mut uids: Vec<u32> = client.uid_search(&format!("UID {}:*", max + 1))?.into_iter().filter(|u| *u as i64 > max).collect();
+        let mut uids: Vec<u32> = if backfill {
+            let here: HashSet<i64> = store.uid_map(folder.id).into_iter().map(|x| x.0).collect();
+            client.uid_search("UID 1:*")?.into_iter().filter(|u| !here.contains(&(*u as i64))).collect()
+        } else {
+            client.uid_search(&format!("UID {}:*", max + 1))?.into_iter().filter(|u| *u as i64 > max).collect()
+        };
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.dedup();
         let total = uids.len();
@@ -394,7 +464,7 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
             let mut fresh: Vec<Fetch> = client
                 .uid_fetch(&imap::make_set(slice), "(UID FLAGS RFC822.SIZE INTERNALDATE)")?
                 .into_iter()
-                .filter(|f| f.uid.is_some_and(|u| u as i64 > max))
+                .filter(|f| f.uid.is_some_and(|u| wanted.contains(&u)))
                 .collect();
             if let Some(cutoff) = cutoff {
                 fresh.retain(|f| f.internal_date.unwrap_or(i64::MAX) >= cutoff);
@@ -413,7 +483,7 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
                 let uids: Vec<u32> = batch.iter().filter_map(|f| f.uid).collect();
                 let meta: HashMap<u32, &Fetch> = batch.iter().filter_map(|f| f.uid.map(|u| (u, f))).collect();
                 let items = if full_batch { "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[])" } else { "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])" };
-                for f in client.uid_fetch(&imap::make_set(&uids), items)? {
+                for f in fetch_or_skip(client, &uids, items)? {
                     let Some(uid) = f.uid else { continue };
                     let m = meta.get(&uid);
                     let flags = f.flags.clone().or_else(|| m.and_then(|m| m.flags.clone())).unwrap_or_default();
@@ -448,7 +518,10 @@ pub fn sync_folder(store: &Store, client: &mut Client, account: &Account, folder
         }
     }
     store.update_folder_state(folder.id, sel.uidvalidity as i64, sel.uidnext as i64, sel.highestmodseq as i64)?;
-    Ok(result)
+    if backfill {
+        store.set_meta(&complete_key(folder.id), &account.sync.days.to_string())?;
+    }
+    Ok(())
 }
 
 /// Downloads bodies that were skipped (too big at the time, or headers only).
@@ -462,12 +535,15 @@ pub fn fetch_missing_bodies(store: &Store, client: &mut Client, account: &Accoun
     if missing.is_empty() {
         return Ok(0);
     }
-    client.select(&raw_name(store, folder), None, false)?;
+    let sel = client.select(&raw_name(store, folder), None, false)?;
+    if renumbered(store, folder.id, &sel) {
+        return Ok(0);
+    }
     let by_uid: HashMap<i64, i64> = missing.iter().map(|(id, uid)| (*uid, *id)).collect();
     let uids: Vec<u32> = missing.iter().map(|(_, uid)| *uid as u32).collect();
     let mut n = 0;
     for chunk in uids.chunks(40) {
-        for f in client.uid_fetch(&imap::make_set(chunk), "(UID BODY.PEEK[])")? {
+        for f in fetch_or_skip(client, chunk, "(UID BODY.PEEK[])")? {
             if let (Some(uid), Some(body)) = (f.uid, f.body) {
                 if let Some(id) = by_uid.get(&(uid as i64)) {
                     store.attach_body(*id, &body)?;
@@ -490,12 +566,22 @@ pub fn fetch_body(store: &Store, account: &Account, id: i64) -> Result<(), SyncE
     }
     let folder = store.folder(row.summary.folder_id).ok_or_else(|| SyncError::from("The folder is gone.".to_string()))?;
     let mut c = connect(store, account)?;
-    c.select(&raw_name(store, &folder), None, true)?;
+    let sel = c.select(&raw_name(store, &folder), None, true)?;
+    if renumbered(store, folder.id, &sel) {
+        c.logout();
+        return Err("The server changed this folder. Check mail, then open the message again.".to_string().into());
+    }
     let got = c.uid_fetch(&row.summary.uid.to_string(), "(UID BODY.PEEK[])")?;
     c.logout();
     let body = got.into_iter().find_map(|f| f.body).ok_or_else(|| SyncError::from("The server no longer has this message.".to_string()))?;
     store.attach_body(id, &body)?;
     Ok(())
+}
+
+/// Whether the server renumbered the folder since it was last synchronised:
+/// the UIDs known here then belong to other messages.
+fn renumbered(store: &Store, folder: i64, sel: &imap::Selected) -> bool {
+    store.folder(folder).is_some_and(|f| f.uidvalidity > 0 && sel.uidvalidity > 0 && f.uidvalidity != sel.uidvalidity as i64)
 }
 
 // ---------------------------------------------------------------------- queued operations
@@ -525,7 +611,7 @@ fn folder_raw(store: &Store, id: i64) -> Option<String> {
 
 /// Replays queued operations in order. Network errors stop the replay
 /// (the rest waits); a refused operation is retried a few times, then dropped.
-pub fn replay_ops(store: &Store, client: &mut Client, account: &Account) -> Result<bool, SyncError> {
+pub fn replay_ops(store: &Store, client: &mut Client, account: &Account, n: &dyn Fn(Event)) -> Result<bool, SyncError> {
     let mut changed = false;
     for (op_id, kind, data, attempts) in store.ops(account.id) {
         match replay_one(store, client, account, &kind, &data) {
@@ -541,6 +627,11 @@ pub fn replay_ops(store: &Store, client: &mut Client, account: &Account) -> Resu
                     for id in ids_of(&data, "ids") {
                         let _ = store.set_hidden(id, false);
                     }
+                    if kind == "append" {
+                        if let Some(message) = keep_refused_upload(store, &data, &e.message) {
+                            n(Event::Notice { message });
+                        }
+                    }
                     store.op_done(op_id);
                     changed = true;
                 }
@@ -548,6 +639,49 @@ pub fn replay_ops(store: &Store, client: &mut Client, account: &Account) -> Resu
         }
     }
     Ok(changed)
+}
+
+/// Where copies of sent mail go that the server's Sent folder refused.
+pub const NOT_UPLOADED: &str = "Sent, not saved on the server";
+
+/// The server refused to store a message. A draft is still here; a copy of
+/// a sent message is kept in a local folder. Returns what to tell the user.
+fn keep_refused_upload(store: &Store, d: &serde_json::Value, why: &str) -> Option<String> {
+    let path = pending_dir(store).join(d["file"].as_str().unwrap_or(""));
+    let raw = std::fs::read(&path).ok()?;
+    if d["draft"].as_i64().is_some() {
+        let _ = std::fs::remove_file(&path);
+        return Some(format!("The server did not take a draft: {why} It is kept on this computer."));
+    }
+    let local = crate::local::account(store).ok()?;
+    let dest = store.upsert_folder(local.id, NOT_UPLOADED, "/", Role::Other, false).ok()?;
+    let _ = store.update_folder_state(dest, 1, 1, 0);
+    let uid = store.max_uid(dest) + 1;
+    let kept = store.insert_message(&NewMessage {
+        account_id: local.id,
+        folder_id: dest,
+        uid,
+        flags: store::SEEN,
+        keywords: &[],
+        size: raw.len() as i64,
+        internal_date: crate::util::now(),
+        modseq: 0,
+        raw: &raw,
+        full: true,
+    });
+    if kept.is_err() {
+        // The file stays in the pending folder.
+        return Some(format!("The message was sent, but its copy could not be saved: {why}"));
+    }
+    let _ = std::fs::remove_file(&path);
+    Some(format!("The message was sent, but the server did not save a copy: {why} The copy is in Local folders > {NOT_UPLOADED}."))
+}
+
+/// Shows messages again whose queued move or delete was dropped.
+fn unhide(store: &Store, ids: &[i64]) {
+    for id in ids {
+        let _ = store.set_hidden(*id, false);
+    }
 }
 
 fn replay_one(store: &Store, c: &mut Client, account: &Account, kind: &str, d: &serde_json::Value) -> Result<(), SyncError> {
@@ -559,7 +693,10 @@ fn replay_one(store: &Store, c: &mut Client, account: &Account, kind: &str, d: &
             if uids.is_empty() {
                 return Ok(());
             }
-            c.select(&raw, None, false)?;
+            let sel = c.select(&raw, None, false)?;
+            if renumbered(store, folder, &sel) {
+                return Ok(());
+            }
             let set = imap::make_set(&uids);
             let add = strs_of(d, "add");
             let remove = strs_of(d, "remove");
@@ -575,12 +712,14 @@ fn replay_one(store: &Store, c: &mut Client, account: &Account, kind: &str, d: &
             let ids = ids_of(d, "ids");
             let dest = d["dest"].as_i64().unwrap_or(0);
             let (Some(raw), Some(dest_raw)) = (folder_raw(store, folder), folder_raw(store, dest)) else {
-                for id in ids {
-                    let _ = store.set_hidden(id, false);
-                }
+                unhide(store, &ids);
                 return Ok(());
             };
-            c.select(&raw, None, false)?;
+            let sel = c.select(&raw, None, false)?;
+            if renumbered(store, folder, &sel) {
+                unhide(store, &ids);
+                return Ok(());
+            }
             let pairs = c.uid_move(&imap::make_set(&uids), &dest_raw)?;
             let src_uid: HashMap<i64, i64> = ids.iter().filter_map(|id| store.summary(*id).map(|s| (s.uid, *id))).collect();
             let mut placed = HashSet::new();
@@ -602,7 +741,11 @@ fn replay_one(store: &Store, c: &mut Client, account: &Account, kind: &str, d: &
             let ids = ids_of(d, "ids");
             if let Some(raw) = folder_raw(store, folder) {
                 if !uids.is_empty() {
-                    c.select(&raw, None, false)?;
+                    let sel = c.select(&raw, None, false)?;
+                    if renumbered(store, folder, &sel) {
+                        unhide(store, &ids);
+                        return Ok(());
+                    }
                     let set = imap::make_set(&uids);
                     c.uid_store(&set, "+FLAGS.SILENT", &["\\Deleted"])?;
                     c.uid_expunge(&set)?;
@@ -617,12 +760,30 @@ fn replay_one(store: &Store, c: &mut Client, account: &Account, kind: &str, d: &
             let file = d["file"].as_str().unwrap_or("");
             let path = pending_dir(store).join(file);
             let Ok(raw) = std::fs::read(&path) else { return Ok(()) };
-            let Some(dest_raw) = folder_raw(store, folder) else {
+            let draft = d["draft"].as_i64();
+            let draft_exists = |id: i64| store.conn.query_row("SELECT 1 FROM drafts WHERE id=?", [id], |_| Ok(())).is_ok();
+            if draft.is_some_and(|id| !draft_exists(id)) {
+                // Discarded or sent before its upload.
                 let _ = std::fs::remove_file(&path);
+                return Ok(());
+            }
+            let Some(dest_raw) = folder_raw(store, folder) else {
+                keep_refused_upload(store, d, "The folder is gone.");
                 return Ok(());
             };
             let flags = strs_of(d, "flags");
             let got = c.append(&dest_raw, &flags.iter().map(|s| s.as_str()).collect::<Vec<_>>(), Some(crate::util::now()), &raw)?;
+            // Without UIDPLUS the server does not say where the draft is; it
+            // is needed to replace it later.
+            if let (None, Some(draft)) = (got, draft) {
+                let msgid = crate::mime::parse(&raw).map(|p| p.message_id).unwrap_or_default();
+                if !msgid.is_empty() && c.select(&dest_raw, None, false).is_ok() {
+                    let found = c.uid_search(&format!("HEADER Message-ID {}", imap::quote(&format!("<{msgid}>"))))?;
+                    if let Some(uid) = found.into_iter().max() {
+                        let _ = store.conn.execute("UPDATE drafts SET server_folder=?1, server_uid=?2 WHERE id=?3", rusqlite::params![folder, uid, draft]);
+                    }
+                }
+            }
             if let Some((_, uid)) = got {
                 let (bits, kws) = store::flags_from_imap(&flags);
                 let (id, _) = store.insert_message(&NewMessage {
@@ -637,9 +798,13 @@ fn replay_one(store: &Store, c: &mut Client, account: &Account, kind: &str, d: &
                     raw: &raw,
                     full: true,
                 })?;
-                if let Some(draft) = d["draft"].as_i64() {
-                    let _ = store.conn.execute("UPDATE drafts SET server_folder=?1, server_uid=?2 WHERE id=?3", rusqlite::params![folder, uid, draft]);
-                    let _ = id;
+                if let Some(draft) = draft {
+                    let n = store.conn.execute("UPDATE drafts SET server_folder=?1, server_uid=?2 WHERE id=?3", rusqlite::params![folder, uid, draft]).unwrap_or(0);
+                    if n == 0 {
+                        // Discarded while it was being uploaded.
+                        store.set_hidden(id, true)?;
+                        store.push_op(account.id, "expunge", &json!({"folder": folder, "uids": [uid], "ids": [id]}))?;
+                    }
                 }
             }
             let _ = std::fs::remove_file(&path);
@@ -700,14 +865,29 @@ pub fn drafts(store: &Store) -> Vec<(i64, crate::compose::Draft, i64)> {
         .unwrap_or_default()
 }
 
+/// Drops uploads of a draft that have not reached the server yet.
+fn drop_queued_uploads(store: &Store, draft_id: i64) {
+    let rows: Vec<(i64, String)> = match store.conn.prepare("SELECT id, coalesce(json_extract(data, '$.file'), '') FROM ops WHERE kind='append' AND json_extract(data, '$.draft')=?") {
+        Ok(mut st) => st.query_map([draft_id], |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.flatten().collect()).unwrap_or_default(),
+        Err(_) => return,
+    };
+    for (op, file) in rows {
+        store.op_done(op);
+        if !file.is_empty() {
+            let _ = std::fs::remove_file(pending_dir(store).join(file));
+        }
+    }
+}
+
 /// Forgets a draft and removes its copy from the server.
 pub fn discard_draft(store: &Store, draft_id: i64) -> Result<(), String> {
-    let row: Option<(i64, i64, i64)> = store
+    let row: Option<(i64, i64)> = store
         .conn
-        .query_row("SELECT account_id, server_folder, server_uid FROM drafts WHERE id=?", [draft_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row("SELECT server_folder, server_uid FROM drafts WHERE id=?", [draft_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok();
-    if let Some((account, folder, uid)) = row {
-        remove_server_draft(store, account, folder, uid)?;
+    if let Some((folder, uid)) = row {
+        remove_server_draft(store, folder, uid)?;
+        drop_queued_uploads(store, draft_id);
         // Attachment copies kept for the draft.
         if let Some(d) = load_draft(store, draft_id) {
             let dir = drafts_dir(store);
@@ -721,8 +901,11 @@ pub fn discard_draft(store: &Store, draft_id: i64) -> Result<(), String> {
     store.conn.execute("DELETE FROM drafts WHERE id=?", [draft_id]).map(|_| ()).map_err(|e| e.to_string())
 }
 
-fn remove_server_draft(store: &Store, account: i64, folder: i64, uid: i64) -> Result<(), String> {
+fn remove_server_draft(store: &Store, folder: i64, uid: i64) -> Result<(), String> {
     if folder > 0 && uid > 0 {
+        // The draft may have moved to another account since: the copy is
+        // removed where it is, never by its number somewhere else.
+        let Some(account) = store.folder(folder).map(|f| f.account_id) else { return Ok(()) };
         let ids: Vec<i64> = store.message_by_uid(folder, uid).into_iter().collect();
         for id in &ids {
             store.set_hidden(*id, true)?;
@@ -754,10 +937,15 @@ pub fn queue_draft_uploads(store: &Store, account: &Account) -> Result<usize, St
     for (id, data, old_folder, old_uid) in rows {
         let Ok(draft) = serde_json::from_str::<crate::compose::Draft>(&data) else { continue };
         let Ok(built) = crate::compose::build_draft(&draft, account, crate::util::now()) else { continue };
+        drop_queued_uploads(store, id);
         let file = save_pending(store, &built.raw)?;
         store.push_op(account.id, "append", &json!({"folder": folder.id, "file": file, "flags": ["\\Draft", "\\Seen"], "draft": id}))?;
-        remove_server_draft(store, account.id, old_folder, old_uid)?;
-        store.conn.execute("UPDATE drafts SET uploaded=1, server_folder=0, server_uid=0 WHERE id=?", [id]).map_err(|e| e.to_string())?;
+        remove_server_draft(store, old_folder, old_uid)?;
+        // Edited in the meantime: uploaded again the next time.
+        store
+            .conn
+            .execute("UPDATE drafts SET uploaded=(data=?2), server_folder=0, server_uid=0 WHERE id=?1", rusqlite::params![id, data])
+            .map_err(|e| e.to_string())?;
         n += 1;
     }
     Ok(n)
@@ -939,6 +1127,17 @@ pub fn outbox(store: &Store) -> Vec<OutboxItem> {
     .unwrap_or_default()
 }
 
+/// The envelope sender: the address the user chose in From, or the
+/// account's own when the message is someone else's (a redirect).
+fn envelope_sender(account: &Account, raw: &[u8]) -> String {
+    let from = crate::mime::parse(raw).and_then(|p| p.from.map(|f| f.email)).unwrap_or_default();
+    if account.addresses().contains(&from.to_lowercase()) {
+        from
+    } else {
+        account.email()
+    }
+}
+
 /// Sends every message that is due. Returns the events to report.
 pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
     let due: Vec<(i64, i64, Vec<u8>, String, String, i64, i64, i64, String)> = {
@@ -965,7 +1164,7 @@ pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
             continue;
         }
         let to: Vec<String> = recipients.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
-        let from = crate::mime::parse(&raw).and_then(|p| p.from.map(|f| f.email)).unwrap_or_else(|| account.email());
+        let from = envelope_sender(&account, &raw);
         // Recorded before the end of the message goes out: if MailForge stops
         // after this, the message may have been delivered and is not sent
         // again by itself.
@@ -989,9 +1188,10 @@ pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
                 }
             }
             Err(e) => {
-                let retry = e.kind == crate::smtp::SendErrorKind::Temporary && attempts < 5;
+                // About two days of trying before giving up.
+            let retry = e.kind == crate::smtp::SendErrorKind::Temporary && attempts < 200;
                 if retry {
-                    let wait = 60 * (1 << attempts.min(5));
+                    let wait = (60 * (1 << attempts.clamp(0, 4))).min(900);
                     let _ = store.conn.execute(
                         "UPDATE outbox SET status='queued', attempts=attempts+1, error=?1, send_at=?2 WHERE id=?3",
                         rusqlite::params![e.message, now + wait, id],
@@ -999,7 +1199,10 @@ pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
                 } else {
                     let _ = store.conn.execute("UPDATE outbox SET status='failed', attempts=attempts+1, error=?1 WHERE id=?2", rusqlite::params![e.message, id]);
                 }
-                events.push(Event::SendFailed { outbox: id, subject, message: e.message });
+                // Reported once when it waits, and again when it is given up.
+                if !retry || attempts == 0 {
+                    events.push(Event::SendFailed { outbox: id, subject, message: e.message, retry });
+                }
             }
         }
     }
@@ -1012,9 +1215,9 @@ pub fn send_due(store: &Store, now: i64) -> Vec<Event> {
 fn after_sent(store: &Store, account: &Account, raw: &[u8], draft_id: i64, reply_to: i64, reply_kind: &str, to: &[String], copy_to_sent: bool) {
     // A copy in Sent (servers like Gmail keep one themselves).
     if copy_to_sent && !account.server_saves_sent && account.kind == Kind::Imap {
-        if let Some(sent) = store.folder_by_role(account.id, Role::Sent) {
+        if let Ok(sent) = crate::actions::role_folder(store, account.id, Role::Sent) {
             if let Ok(file) = save_pending(store, raw) {
-                let _ = store.push_op(account.id, "append", &json!({"folder": sent.id, "file": file, "flags": ["\\Seen"]}));
+                let _ = store.push_op(account.id, "append", &json!({"folder": sent, "file": file, "flags": ["\\Seen"]}));
             }
         }
     } else if copy_to_sent && account.kind != Kind::Imap {
@@ -1208,15 +1411,50 @@ fn outbox_loop(dir: &Path, n: Notifier, stop: Arc<AtomicBool>, poke: Arc<AtomicB
     }
 }
 
+/// What a round did, also when it ended early.
+#[derive(Debug, Default)]
+pub struct Round {
+    /// New Inbox mail that is still in the Inbox after the rules ran.
+    pub kept: Vec<i64>,
+    /// Older mail was still being downloaded: nothing to notify about.
+    pub backfill: bool,
+    /// Folders the server refused to open, with its answer.
+    pub refused: Vec<(String, String)>,
+    pub error: Option<SyncError>,
+}
+
 /// One full round: operations, folder list, folders, bodies, drafts.
+/// Returns the new Inbox mail, or the first error.
 pub fn sync_account(store: &Store, client: &mut Client, account: &Account, only: Option<i64>, n: &dyn Fn(Event)) -> Result<Vec<i64>, SyncError> {
+    let r = sync_round(store, client, account, only, n);
+    match r.error {
+        Some(e) => Err(e),
+        None => Ok(r.kept),
+    }
+}
+
+/// Like [`sync_account`], but says what was done before an error. New mail
+/// always goes through the rules and the junk filter, even if the
+/// connection breaks later in the round.
+pub fn sync_round(store: &Store, client: &mut Client, account: &Account, only: Option<i64>, n: &dyn Fn(Event)) -> Round {
+    let mut round = Round::default();
+    let mut new_inbox = Vec::new();
+    let r = sync_folders(store, client, account, only, n, &mut round, &mut new_inbox);
+    // Rules, blocked senders and the junk filter for new Inbox mail.
+    round.kept = crate::rules::apply_new(store, account, &new_inbox);
+    // The rules may have queued moves: do them now.
+    round.error = r.and_then(|_| replay_ops(store, client, account, n).map(|_| ())).err();
+    round
+}
+
+fn sync_folders(store: &Store, client: &mut Client, account: &Account, only: Option<i64>, n: &dyn Fn(Event), round: &mut Round, new_inbox: &mut Vec<i64>) -> Result<(), SyncError> {
     let mut account = account.clone();
     if client.has("X-GM-EXT-1") && !account.server_saves_sent {
         account.server_saves_sent = true;
         let _ = store.save_account(&mut account);
     }
     queue_draft_uploads(store, &account)?;
-    replay_ops(store, client, &account)?;
+    replay_ops(store, client, &account, n)?;
     for e in check_unsure_sends(store, client, &account)? {
         n(e);
     }
@@ -1231,63 +1469,120 @@ pub fn sync_account(store: &Store, client: &mut Client, account: &Account, only:
     }
     // The Inbox first.
     folders.sort_by_key(|f| if f.role == Role::Inbox { 0 } else { 1 });
-    let mut new_inbox = Vec::new();
+    let mut opened = Vec::new();
     for f in &folders {
         n(Event::Status { account: account.id, text: format!("Checking {}", f.name()) });
-        let r = sync_folder(store, client, &account, f, n)?;
+        let mut found = FolderResult::default();
+        let r = sync_folder_into(store, client, &account, f, n, &mut found);
         if f.role == Role::Inbox {
-            new_inbox.extend(r.new_ids);
+            new_inbox.extend(found.new_ids);
+            round.backfill |= found.backfill;
+        }
+        match r {
+            Ok(()) => opened.push(f),
+            // One folder the server will not open must not keep the others
+            // from being checked.
+            Err(e) if e.refused => round.refused.push((f.name(), e.message)),
+            Err(e) => return Err(e),
         }
     }
-    for f in &folders {
-        fetch_missing_bodies(store, client, &account, f, 100)?;
+    for f in opened {
+        match fetch_missing_bodies(store, client, &account, f, 100) {
+            Err(e) if !e.refused => return Err(e),
+            _ => {}
+        }
     }
-    // Rules, blocked senders and the junk filter for new Inbox mail.
-    let kept = crate::rules::apply_new(store, &account, &new_inbox);
-    // The rules may have queued moves: do them now.
-    replay_ops(store, client, &account)?;
-    Ok(kept)
+    Ok(())
+}
+
+/// What the window asked a worker to do since it last looked.
+#[derive(Default)]
+struct Asked {
+    stop: bool,
+    all: bool,
+    folder: Option<i64>,
+}
+
+fn read_commands(rx: &Receiver<Command>) -> Asked {
+    let mut a = Asked::default();
+    loop {
+        match rx.try_recv() {
+            Ok(Command::Stop) => a.stop = true,
+            Ok(Command::SyncAll) => a.all = true,
+            Ok(Command::SyncFolder(id)) => a.folder = Some(id),
+            Ok(Command::Flush) => {}
+            Err(_) => return a,
+        }
+    }
+}
+
+/// Time left until the next full round; `last` is empty before the first
+/// one (and after "Check mail").
+fn until_full(last: Option<Instant>, every: Duration) -> Duration {
+    last.map(|t| every.saturating_sub(t.elapsed())).unwrap_or(Duration::ZERO)
+}
+
+/// Unread new mail to notify about.
+fn unread_of(store: &Store, kept: Vec<i64>) -> Vec<i64> {
+    kept.into_iter().filter(|id| store.summary(*id).is_some_and(|s| !s.seen())).collect()
 }
 
 fn worker_loop(dir: &Path, account_id: i64, rx: Receiver<Command>, poke: Arc<AtomicBool>, stop: Arc<AtomicBool>, paused: Arc<AtomicBool>, n: Notifier) {
     let Ok(store) = Store::open(dir) else { return };
     let mut backoff = 15u64;
-    let mut last_full = Instant::now() - Duration::from_secs(86400);
+    let mut last_full: Option<Instant> = None;
     let mut only: Option<i64> = None;
     let mut first = true;
+    let mut told_refused: Vec<String> = Vec::new();
+    // Waits, then reads the commands; true when the worker must end.
+    macro_rules! pause {
+        ($d:expr) => {{
+            let ended = wait(&poke, &stop, $d);
+            let a = read_commands(&rx);
+            if a.all {
+                last_full = None;
+            }
+            only = a.folder.or(only);
+            ended || a.stop
+        }};
+    }
     'outer: loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let Some(account) = store.account(account_id) else { break };
         if paused.load(Ordering::Relaxed) {
-            if wait(&poke, &stop, Duration::from_secs(5)) {
+            if pause!(Duration::from_secs(5)) {
                 break;
             }
             continue;
         }
+        let every = Duration::from_secs(account.sync.interval_minutes.max(1) as u64 * 60);
         if account.kind == Kind::Pop3 {
-            let r = crate::pop3::sync(&store, &account);
+            let mut ids = Vec::new();
+            let r = crate::pop3::sync_into(&store, &account, &mut ids);
+            // Whatever arrived before an error goes through the rules too.
+            let unread = unread_of(&store, crate::rules::apply_new(&store, &account, &ids));
+            if !unread.is_empty() && !first {
+                n.send(Event::NewMail { account: account_id, ids: unread });
+            }
+            let mut delay = every;
             match r {
-                Ok(ids) => {
-                    let kept = crate::rules::apply_new(&store, &account, &ids);
-                    let unread: Vec<i64> = kept.into_iter().filter(|id| store.summary(*id).is_some_and(|s| !s.seen())).collect();
-                    if !unread.is_empty() && !first {
-                        n.send(Event::NewMail { account: account_id, ids: unread });
-                    }
+                Ok(()) => {
+                    first = false;
+                    backoff = 15;
                     n.send(Event::Synced { account: account_id });
                 }
-                Err(e) => n.send(Event::Error { account: account_id, message: e.message.clone(), auth: e.auth }),
-            }
-            first = false;
-            let mins = account.sync.interval_minutes.max(1) as u64;
-            if wait(&poke, &stop, Duration::from_secs(mins * 60)) {
-                break;
-            }
-            while let Ok(c) = rx.try_recv() {
-                if c == Command::Stop {
-                    break 'outer;
+                Err(e) => {
+                    if e.transient {
+                        delay = every.min(Duration::from_secs(backoff));
+                        backoff = (backoff * 2).min(600);
+                    }
+                    n.send(Event::Error { account: account_id, message: e.message, auth: e.auth });
                 }
+            }
+            if pause!(delay) {
+                break;
             }
             continue;
         }
@@ -1298,48 +1593,46 @@ fn worker_loop(dir: &Path, account_id: i64, rx: Receiver<Command>, poke: Arc<Ato
                 n.send(Event::Error { account: account_id, message: e.message.clone(), auth: e.auth });
                 let delay = if e.auth { 3600 } else { backoff };
                 backoff = (backoff * 2).min(600);
-                if wait(&poke, &stop, Duration::from_secs(delay)) {
+                if pause!(Duration::from_secs(delay)) {
                     break;
-                }
-                while let Ok(c) = rx.try_recv() {
-                    if c == Command::Stop {
-                        break 'outer;
-                    }
                 }
                 continue;
             }
         };
-        backoff = 15;
         // Connected: sync, then wait in IDLE, until an error drops the connection.
         loop {
-            let full = only.is_none() && last_full.elapsed() >= Duration::from_secs(account.sync.interval_minutes.max(1) as u64 * 60);
+            let full = only.is_none() && until_full(last_full, every).is_zero();
             let scope = if full { None } else { Some(only.unwrap_or(0)) };
-            let r = sync_account(&store, &mut client, &account, scope, &|e| n.send(e));
-            match r {
-                Ok(kept) => {
-                    if full {
-                        last_full = Instant::now();
-                    }
-                    let unread: Vec<i64> = kept.into_iter().filter(|id| store.summary(*id).is_some_and(|s| !s.seen())).collect();
-                    if !unread.is_empty() && !first {
-                        n.send(Event::NewMail { account: account_id, ids: unread });
-                    }
-                    first = false;
-                    n.send(Event::Synced { account: account_id });
+            let r = sync_round(&store, &mut client, &account, scope, &|e| n.send(e));
+            let unread = unread_of(&store, r.kept);
+            if !unread.is_empty() && !first && !r.backfill {
+                n.send(Event::NewMail { account: account_id, ids: unread });
+            }
+            if let Some(e) = r.error {
+                n.send(Event::Error { account: account_id, message: e.message.clone(), auth: e.auth });
+                client.logout();
+                let delay = if e.auth { 3600 } else { backoff };
+                backoff = (backoff * 2).min(600);
+                if pause!(Duration::from_secs(delay)) {
+                    break 'outer;
                 }
-                Err(e) => {
-                    n.send(Event::Error { account: account_id, message: e.message.clone(), auth: e.auth });
-                    client.logout();
-                    if wait(&poke, &stop, Duration::from_secs(if e.auth { 3600 } else { backoff })) {
-                        break 'outer;
-                    }
-                    continue 'outer;
+                continue 'outer;
+            }
+            backoff = 15;
+            if full {
+                last_full = Some(Instant::now());
+            }
+            first = false;
+            n.send(Event::Synced { account: account_id });
+            for (folder, why) in r.refused {
+                // Said once, not every few minutes.
+                if !told_refused.contains(&folder) {
+                    n.send(Event::Notice { message: format!("{}: the server did not open the folder \"{folder}\": {why}", account.name) });
+                    told_refused.push(folder);
                 }
             }
-            only = None;
             // Wait for news.
-            let until_full = Duration::from_secs(account.sync.interval_minutes.max(1) as u64 * 60).saturating_sub(last_full.elapsed());
-            let max = until_full.clamp(Duration::from_secs(5), Duration::from_secs(25 * 60));
+            let max = until_full(last_full, every).clamp(Duration::from_secs(5), Duration::from_secs(25 * 60));
             let idle_result = if account.sync.idle && client.has("IDLE") {
                 match store.folder_by_role(account.id, Role::Inbox) {
                     Some(inbox) => client.select(&raw_name(&store, &inbox), None, false).map_err(SyncError::from).and_then(|sel| {
@@ -1361,30 +1654,32 @@ fn worker_loop(dir: &Path, account_id: i64, rx: Receiver<Command>, poke: Arc<Ato
                 break 'outer;
             }
             poke.store(false, Ordering::SeqCst);
-            while let Ok(c) = rx.try_recv() {
-                match c {
-                    Command::Stop => {
-                        client.logout();
-                        break 'outer;
-                    }
-                    Command::SyncAll => last_full = Instant::now() - Duration::from_secs(86400),
-                    Command::SyncFolder(id) => only = Some(id),
-                    Command::Flush => {}
-                }
+            let asked = read_commands(&rx);
+            if asked.stop {
+                client.logout();
+                break 'outer;
             }
+            if asked.all {
+                last_full = None;
+            }
+            only = asked.folder;
             match idle_result {
                 Ok(IdleEnd::Changed) => {
                     client.take_pending();
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    client.logout();
                     if e.transient {
                         // Reconnect quietly.
-                        client.logout();
                         continue 'outer;
                     }
                     n.send(Event::Error { account: account_id, message: e.message, auth: e.auth });
-                    client.logout();
+                    let delay = Duration::from_secs(backoff);
+                    backoff = (backoff * 2).min(600);
+                    if pause!(delay) {
+                        break 'outer;
+                    }
                     continue 'outer;
                 }
             }
@@ -1926,5 +2221,174 @@ mod tests {
         assert!(store.folder(id).is_some());
         round(&store, &a);
         assert!(srv.folders(ALICE).iter().any(|f| f == "Later"));
+    }
+
+    #[test]
+    fn an_interrupted_first_download_goes_on() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        for i in 1..=6 {
+            srv.deliver(ALICE, "INBOX", &mail(i, &format!("Message {i}")), &[]);
+        }
+        round(&store, &a);
+        let ib = inbox(&store, &a);
+        assert_eq!(ib.total, 6);
+        // As if it had stopped after the newest three.
+        store.conn.execute("DELETE FROM messages WHERE folder_id=?1 AND uid<=3", [ib.id]).unwrap();
+        store.conn.execute("DELETE FROM meta WHERE key=?", [complete_key(ib.id)]).unwrap();
+        let mut c = connect(&store, &a).unwrap();
+        let r = sync_round(&store, &mut c, &a, None, &|_| {});
+        c.logout();
+        assert!(r.error.is_none());
+        assert!(r.backfill, "old mail is not announced as new");
+        assert_eq!(store.uid_map(ib.id).len(), 6);
+        assert!(round(&store, &a).is_empty());
+    }
+
+    #[test]
+    fn one_refused_folder_or_message_does_not_stop_the_rest() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        srv.deliver(ALICE, "INBOX", &mail(1, "one"), &[]);
+        round(&store, &a);
+        srv.deliver(ALICE, "INBOX", &mail(2, "two"), &[]);
+        srv.deliver(ALICE, "Archive", &mail(3, "three"), &[]);
+        srv.refuse("Projects");
+        let mut c = connect(&store, &a).unwrap();
+        let r = sync_round(&store, &mut c, &a, None, &|_| {});
+        c.logout();
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(r.refused.len(), 1);
+        assert_eq!(inbox(&store, &a).total, 2);
+        assert_eq!(store.folder_by_role(a.id, Role::Archive).unwrap().total, 1);
+    }
+
+    #[test]
+    fn queued_changes_never_hit_a_renumbered_folder() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        srv.deliver(ALICE, "INBOX", &mail(1, "one"), &[]);
+        srv.deliver(ALICE, "INBOX", &mail(2, "two"), &[]);
+        round(&store, &a);
+        let ids: Vec<i64> = store.list(&store::View::Folder(inbox(&store, &a).id), Default::default(), false, 10).iter().map(|m| m.id).collect();
+        crate::actions::delete(&store, &ids[..1]).unwrap();
+        crate::actions::star(&store, &ids[1..], true).unwrap();
+        srv.set_uidvalidity(ALICE, "INBOX", 77);
+        let mut c = connect(&store, &a).unwrap();
+        let _ = sync_round(&store, &mut c, &a, None, &|_| {});
+        c.logout();
+        round(&store, &a);
+        assert_eq!(srv.messages(ALICE, "INBOX").len(), 2);
+        assert!(srv.messages(ALICE, "Trash").is_empty());
+        assert!(srv.messages(ALICE, "INBOX").iter().all(|m| !m.flags.iter().any(|f| f == "\\Flagged")));
+        assert_eq!(inbox(&store, &a).total, 2, "both are shown again");
+    }
+
+    #[test]
+    fn a_sent_copy_the_server_refuses_is_kept_here() {
+        let (srv, store, a) = setup(FakeOptions::default());
+        srv.add_user("bob@example.test", "pw");
+        round(&store, &a);
+        srv.refuse("APPEND");
+        let mut d = crate::compose::new_draft(&a, 0);
+        d.to = "bob@example.test".into();
+        d.subject = "Keep me".into();
+        let built = crate::compose::build(&d, &a, crate::util::now(), None).unwrap();
+        queue_send(&store, a.id, &built, "Keep me", crate::util::now(), 0, 0, "").unwrap();
+        assert_eq!(send_due(&store, crate::util::now()).len(), 1);
+        let notices = std::cell::RefCell::new(0);
+        // Refusals can pass, so it is tried three times before giving up (a
+        // round goes through the queue at its start and at its end).
+        for round in 1..=2 {
+            assert_eq!(*notices.borrow(), 0, "told too early, in round {round}");
+            let mut c = connect(&store, &a).unwrap();
+            let r = sync_round(&store, &mut c, &a, None, &|e| *notices.borrow_mut() += matches!(e, Event::Notice { .. }) as i32);
+            c.logout();
+            assert!(r.error.is_none(), "{:?}", r.error);
+        }
+        assert_eq!(notices.into_inner(), 1);
+        let local = crate::local::account(&store).unwrap();
+        let f = store.folder_by_path(local.id, NOT_UPLOADED).unwrap();
+        assert_eq!(store.list(&store::View::Folder(f.id), Default::default(), false, 10)[0].subject, "Keep me");
+        assert_eq!(store.pending_ops(), 0);
+    }
+
+    fn drafts(srv: &FakeServer) -> usize {
+        srv.messages(ALICE, "Drafts").len()
+    }
+
+    fn drafts_scenario(opts: FakeOptions) {
+        let (srv, store, a) = setup(opts);
+        round(&store, &a);
+        let upload = || {
+            store.conn.execute("UPDATE drafts SET updated=0", []).unwrap();
+            queue_draft_uploads(&store, &a).unwrap();
+            round(&store, &a);
+        };
+        let mut d = crate::compose::new_draft(&a, 0);
+        d.to = "bob@example.test".into();
+        d.subject = "Draft one".into();
+        d.text = "first".into();
+        let id = save_draft(&store, 0, &d).unwrap();
+        upload();
+        assert_eq!(drafts(&srv), 1);
+        // Edited: replaced, not added.
+        d.text = "second".into();
+        assert_eq!(save_draft(&store, id, &d).unwrap(), id);
+        upload();
+        round(&store, &a);
+        let m = srv.messages(ALICE, "Drafts");
+        assert_eq!(m.len(), 1);
+        assert!(String::from_utf8_lossy(&m[0].raw).contains("second"));
+        discard_draft(&store, id).unwrap();
+        round(&store, &a);
+        round(&store, &a);
+        assert_eq!(drafts(&srv), 0);
+        // Discarded before the upload: never reaches the server.
+        d.subject = "Draft two".into();
+        let id = save_draft(&store, 0, &d).unwrap();
+        store.conn.execute("UPDATE drafts SET updated=0", []).unwrap();
+        assert_eq!(queue_draft_uploads(&store, &a).unwrap(), 1);
+        discard_draft(&store, id).unwrap();
+        round(&store, &a);
+        assert_eq!(drafts(&srv), 0);
+    }
+
+    #[test]
+    fn drafts_on_the_server_follow_the_local_ones() {
+        drafts_scenario(FakeOptions::default());
+        drafts_scenario(FakeOptions { uidplus: false, ..Default::default() });
+    }
+
+    #[test]
+    fn mail_waits_when_the_server_cannot_be_reached() {
+        let (_srv, store, mut a) = setup(FakeOptions::default());
+        // A port nobody listens on.
+        a.outgoing.port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        store.save_account(&mut a).unwrap();
+        let mut d = crate::compose::new_draft(&a, 0);
+        d.to = "bob@example.test".into();
+        let built = crate::compose::build(&d, &a, crate::util::now(), None).unwrap();
+        let id = queue_send(&store, a.id, &built, "x", crate::util::now(), 0, 0, "").unwrap();
+        let due = |s: &Store| {
+            s.conn.execute("UPDATE outbox SET send_at=0", []).unwrap();
+            send_due(s, crate::util::now())
+        };
+        assert!(matches!(due(&store).as_slice(), [Event::SendFailed { retry: true, .. }]));
+        assert!(due(&store).is_empty(), "said once");
+        store.conn.execute("UPDATE outbox SET attempts=500", []).unwrap();
+        assert!(matches!(due(&store).as_slice(), [Event::SendFailed { retry: false, .. }]));
+        assert_ne!(status(&store, id), "queued");
+    }
+
+    #[test]
+    fn the_chosen_address_is_the_envelope_sender() {
+        let mut a = Account { identities: vec![Identity { email: ALICE.into(), ..Default::default() }, Identity { email: "Info@example.test".into(), ..Default::default() }], ..Default::default() };
+        a.id = 1;
+        assert_eq!(envelope_sender(&a, b"From: Info@example.test\r\n\r\nx").to_lowercase(), "info@example.test");
+        assert_eq!(envelope_sender(&a, b"From: stranger@example.org\r\n\r\nx"), ALICE);
+    }
+
+    #[test]
+    fn the_first_round_is_due_at_once() {
+        assert!(until_full(None, Duration::from_secs(600)).is_zero());
+        assert!(until_full(Some(Instant::now()), Duration::from_secs(600)) > Duration::from_secs(590));
     }
 }

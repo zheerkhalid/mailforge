@@ -2,7 +2,7 @@
 //! the account's local Inbox, optionally leaving them on the server.
 
 use crate::account::{Account, AuthStyle, Security, Server};
-use crate::store::{self, NewMessage, Role, Store};
+use crate::store::{NewMessage, Role, Store};
 use crate::sync::SyncError;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -46,7 +46,7 @@ pub struct Client {
 }
 
 fn io(e: impl std::fmt::Display) -> SyncError {
-    SyncError { message: format!("Could not reach the mail server: {e}"), auth: false, transient: true }
+    SyncError { message: format!("Could not reach the mail server: {e}"), auth: false, transient: true, refused: false }
 }
 
 impl Client {
@@ -90,7 +90,11 @@ impl Client {
         if let Some(rest) = l.strip_prefix("+OK") {
             Ok(rest.trim().to_string())
         } else {
-            Err(format!("The server answered: {}", l.trim_start_matches("-ERR").trim()).into())
+            let message = format!("The server answered: {}", l.trim_start_matches("-ERR").trim());
+            // "The mailbox is in use", "try again later" (RFC 2449, RFC 3206).
+            let up = l.to_ascii_uppercase();
+            let transient = ["[IN-USE]", "[SYS/", "[LOGIN-DELAY]"].iter().any(|c| up.contains(c));
+            Err(SyncError { message, auth: false, transient, refused: !transient })
         }
     }
 
@@ -120,7 +124,11 @@ impl Client {
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<(), SyncError> {
         self.cmd(&format!("USER {user}"))?;
-        self.cmd(&format!("PASS {password}")).map_err(|e| SyncError { auth: true, transient: false, message: format!("The server refused the sign-in: {}", e.message) })?;
+        self.cmd(&format!("PASS {password}")).map_err(|e| match e.refused {
+            true => SyncError { auth: true, transient: false, refused: false, message: format!("The server refused the sign-in: {}", e.message) },
+            // The network, or a busy mailbox: the password may well be right.
+            false => e,
+        })?;
         Ok(())
     }
 
@@ -146,37 +154,67 @@ impl Client {
         self.cmd(&format!("DELE {n}")).map(|_| ())
     }
 
-    pub fn quit(&mut self) {
-        let _ = self.cmd("QUIT");
+    /// Ends the session; only now does the server delete what was marked.
+    pub fn quit(&mut self) -> Result<(), SyncError> {
+        self.cmd("QUIT").map(|_| ())
     }
 }
 
 /// Downloads new messages. Returns the new local message ids.
 pub fn sync(store: &Store, account: &Account) -> Result<Vec<i64>, SyncError> {
+    let mut ids = Vec::new();
+    sync_into(store, account, &mut ids).map(|_| ids)
+}
+
+/// Like [`sync`], but the messages that arrived before an error are in `new_ids`.
+pub fn sync_into(store: &Store, account: &Account, new_ids: &mut Vec<i64>) -> Result<(), SyncError> {
     if account.incoming.auth == AuthStyle::OAuth2 {
         return Err("POP3 accounts sign in with a password.".to_string().into());
     }
     let inbox = crate::actions::local_folder(store, account.id, Role::Inbox).ok_or_else(|| SyncError::from("Could not create the Inbox.".to_string()))?;
     let mut c = Client::connect(&account.incoming)?;
     let user = if account.incoming.username.is_empty() { account.email() } else { account.incoming.username.clone() };
-    let pw = store.secret(&account.secret_key("password")).ok_or_else(|| SyncError { message: "Enter the password for this account.".into(), auth: true, transient: false })?;
+    let pw = store.secret(&account.secret_key("password")).ok_or_else(|| SyncError { message: "Enter the password for this account.".into(), auth: true, transient: false, refused: false })?;
     c.login(&user, &pw)?;
     store.conn.execute("CREATE TABLE IF NOT EXISTS pop3_seen (account_id INTEGER NOT NULL, uidl TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(account_id, uidl))", []).map_err(|e| e.to_string())?;
     let list = c.uidl()?;
-    let mut new_ids = Vec::new();
+    if !account.sync.leave_on_server {
+        // The copy here will be the only one: every change goes to the disk
+        // before the server is told to delete the message.
+        store.conn.execute_batch("PRAGMA synchronous=FULL").map_err(|e| e.to_string())?;
+    }
+    // `seen` is negative for a message that was downloaded to be removed from
+    // the server, until the server confirmed it at the end of a session.
+    let mut skipped = None;
     for (n, uidl) in &list {
-        let known = store.conn.query_row("SELECT 1 FROM pop3_seen WHERE account_id=?1 AND uidl=?2", rusqlite::params![account.id, uidl], |_| Ok(())).is_ok();
-        if known {
+        let seen: Option<i64> = store.conn.query_row("SELECT seen FROM pop3_seen WHERE account_id=?1 AND uidl=?2", rusqlite::params![account.id, uidl], |r| r.get(0)).ok();
+        if let Some(seen) = seen {
+            if seen < 0 && !account.sync.leave_on_server {
+                c.dele(*n)?;
+            }
             continue;
         }
-        let raw = c.retr(*n)?;
+        let raw = match c.retr(*n) {
+            Ok(r) => r,
+            // One message the server cannot hand out: the others still come.
+            Err(e) if e.refused => {
+                skipped = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let uid = store.max_uid(inbox) + 1;
         let (id, _) = store.insert_message(&NewMessage { account_id: account.id, folder_id: inbox, uid, flags: 0, keywords: &[], size: raw.len() as i64, internal_date: crate::util::now(), modseq: 0, raw: &raw, full: true })?;
-        store.conn.execute("INSERT OR IGNORE INTO pop3_seen(account_id, uidl, seen) VALUES(?1, ?2, ?3)", rusqlite::params![account.id, uidl, crate::util::now()]).map_err(|e| e.to_string())?;
+        new_ids.push(id);
+        let seen = if account.sync.leave_on_server { crate::util::now() } else { -crate::util::now() };
+        if !account.sync.leave_on_server {
+            let blob = store.message(id).and_then(|m| m.blob).ok_or_else(|| SyncError::from("A message was not saved.".to_string()))?;
+            store.sync_blob(&blob).map_err(|e| SyncError::from(format!("Could not save the message file: {e}")))?;
+        }
+        store.conn.execute("INSERT OR IGNORE INTO pop3_seen(account_id, uidl, seen) VALUES(?1, ?2, ?3)", rusqlite::params![account.id, uidl, seen]).map_err(|e| e.to_string())?;
         if !account.sync.leave_on_server {
             c.dele(*n)?;
         }
-        new_ids.push(id);
     }
     // Forget ids the server no longer has.
     let on_server: std::collections::HashSet<&str> = list.iter().map(|(_, u)| u.as_str()).collect();
@@ -186,9 +224,11 @@ pub fn sync(store: &Store, account: &Account) -> Result<Vec<i64>, SyncError> {
             let _ = store.conn.execute("DELETE FROM pop3_seen WHERE account_id=?1 AND uidl=?2", rusqlite::params![account.id, u]);
         }
     }
-    c.quit();
-    let _ = store::SEEN;
-    Ok(new_ids)
+    c.quit()?;
+    match skipped {
+        Some(e) => Err(SyncError { message: format!("A message could not be downloaded. {}", e.message), ..e }),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +267,63 @@ mod tests {
         // Wrong password.
         s.set_secret(&a.secret_key("password"), "nope").unwrap();
         assert!(sync(&s, &a).unwrap_err().auth);
+    }
+
+    /// Serves one message; `quit` decides how QUIT is answered.
+    #[test]
+    fn a_delete_the_server_never_confirmed_is_repeated() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            for (i, s) in l.incoming().flatten().enumerate() {
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let _ = w.write_all(b"+OK\r\n");
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 0 {
+                    let up = line.trim().to_ascii_uppercase();
+                    log2.lock().unwrap().push(format!("{i} {up}"));
+                    let cmd = up.split(' ').next().unwrap_or("").to_string();
+                    let answer = match cmd.as_str() {
+                        // The first session breaks before the end.
+                        "QUIT" if i == 0 => break,
+                        "PASS" if i == 1 => "-ERR [IN-USE] mailbox busy\r\n",
+                        "UIDL" => "+OK\r\n1 abc\r\n.\r\n",
+                        "LIST" => "+OK\r\n1 20\r\n.\r\n",
+                        "STAT" => "+OK 1 20\r\n",
+                        "CAPA" => "+OK\r\nUIDL\r\nUSER\r\n.\r\n",
+                        "RETR" => "+OK\r\nSubject: x\r\n\r\nx\r\n.\r\n",
+                        _ => "+OK\r\n",
+                    };
+                    let _ = w.write_all(answer.as_bytes());
+                    line.clear();
+                }
+            }
+        });
+        let s = Store::open_temp("pop3-del").unwrap();
+        let mut a = Account {
+            name: "POP".into(),
+            kind: Kind::Pop3,
+            incoming: Server { host: "127.0.0.1".into(), port, security: Security::Plain, username: "alice@example.test".into(), ..Default::default() },
+            identities: vec![Identity { email: "alice@example.test".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        a.sync.leave_on_server = false;
+        s.save_account(&mut a).unwrap();
+        s.set_secret(&a.secret_key("password"), "pw").unwrap();
+        let mut ids = Vec::new();
+        assert!(sync_into(&s, &a, &mut ids).is_err());
+        assert_eq!(ids.len(), 1, "what arrived before the error is reported");
+        // A busy mailbox is not a wrong password.
+        let e = sync(&s, &a).unwrap_err();
+        assert!(e.transient && !e.auth, "{e:?}");
+        assert!(sync(&s, &a).unwrap().is_empty(), "not downloaded twice");
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l == "0 DELE 1") && log.iter().any(|l| l == "2 DELE 1"), "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.contains("RETR")).count(), 1);
     }
 }

@@ -324,6 +324,10 @@ fn build_inner(draft: &Draft, account: &Account, now: i64, pgp: Option<PgpParts>
     if !cc.is_empty() {
         mb = mb.cc(mailbox_list(&cc));
     }
+    if !sending && !bcc.is_empty() {
+        // Only in the draft on the server, so it is not forgotten there.
+        mb = mb.bcc(mailbox_list(&bcc));
+    }
     if !id.reply_to.trim().is_empty() {
         let rt = parse_addresses(&id.reply_to)?;
         mb = mb.reply_to(mailbox_list(&rt));
@@ -449,14 +453,37 @@ pub fn wrap_pgp(raw: &[u8], p: &PgpParts) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Mailboxes for a header line: names in other scripts as encoded words.
+fn header_mailboxes(list: &[Mailbox]) -> String {
+    use base64::Engine;
+    let one = |m: &Mailbox| {
+        if m.name.is_ascii() {
+            return format_mailbox(&m.name, &m.email);
+        }
+        // An encoded word is at most 75 characters long.
+        let mut words = Vec::new();
+        let mut cur = String::new();
+        for c in m.name.chars() {
+            if cur.len() + c.len_utf8() > 42 {
+                words.push(std::mem::take(&mut cur));
+            }
+            cur.push(c);
+        }
+        words.push(cur);
+        let words: Vec<String> = words.iter().map(|w| format!("=?utf-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(w))).collect();
+        format!("{} <{}>", words.join("\r\n "), m.email)
+    };
+    list.iter().map(one).collect::<Vec<_>>().join(",\r\n ")
+}
+
 /// Redirect: the original message, unchanged, with Resent-* headers on top.
 pub fn redirect(raw: &[u8], from: &Identity, to: &[Mailbox], now: i64) -> Built {
     let domain = crate::util::domain_of(&from.email);
     let mid = format!("{}.{}@{}", crate::util::random_hex(10), now, domain);
     let mut out = format!(
         "Resent-From: {}\r\nResent-To: {}\r\nResent-Date: {}\r\nResent-Message-ID: <{mid}>\r\n",
-        from.mailbox(),
-        join_addresses(to),
+        header_mailboxes(&[Mailbox { name: from.name.clone(), email: from.email.clone() }]),
+        header_mailboxes(to),
         crate::util::rfc2822(now, 0),
     )
     .into_bytes();
@@ -656,5 +683,27 @@ mod tests {
         let inner = crate::mime::parse(&dec.data).unwrap();
         assert!(inner.text.unwrap().contains("the plan"));
         assert!(dec.signature.unwrap().valid);
+    }
+
+    #[test]
+    fn redirect_encodes_names_in_other_scripts() {
+        let id = Identity { name: "ژیار ئەحمەد کوردستان".into(), email: "z@example.test".into(), ..Default::default() };
+        let b = redirect(b"From: x@example.test\r\n\r\nx\r\n", &id, &[Mailbox { name: "Sara".into(), email: "sara@example.test".into() }], 0);
+        let end = b.raw.windows(5).position(|w| w == b"From:" ).unwrap();
+        assert!(b.raw[..end].is_ascii() || b.raw.is_ascii());
+        let text = String::from_utf8_lossy(&b.raw).to_string();
+        assert!(text.starts_with("Resent-From: =?utf-8?B?"), "{text}");
+        assert!(text.lines().all(|l| l.len() <= 100), "{text}");
+    }
+
+    #[test]
+    fn hidden_recipients_stay_in_the_draft_only() {
+        let a = acct();
+        let mut d = new_draft(&a, 0);
+        d.to = "bob@example.test".into();
+        d.bcc = "secret@example.test".into();
+        let sent = build(&d, &a, 0, None).unwrap();
+        assert!(!String::from_utf8_lossy(&sent.raw).contains("secret@example.test"));
+        assert!(sent.recipients.contains(&"secret@example.test".to_string()));
     }
 }

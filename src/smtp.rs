@@ -80,11 +80,15 @@ fn transport(server: &Server, creds: &Credentials) -> Result<SmtpTransport, Send
 fn classify(e: lettre::transport::smtp::Error) -> SendError {
     let text = e.to_string();
     let lower = text.to_lowercase();
-    if lower.contains("535") || lower.contains("534") || lower.contains("authentication") || lower.contains("credentials")
+    let auth = match e.status().map(u16::from) {
+        // The answer's text may say anything ("message 535 refused"): only
+        // the code counts. 454 is a temporary failure to check a password.
+        Some(code) => matches!(code, 530 | 534 | 535 | 538),
         // A refused XOAUTH2 token comes back as a 334 error challenge, which
         // lettre reports as an unexpected challenge.
-        || lower.contains("does not expect a challenge")
-    {
+        None => lower.contains("authentication") || lower.contains("credentials") || lower.contains("does not expect a challenge"),
+    };
+    if auth {
         return SendError { kind: SendErrorKind::Auth, message: format!("The outgoing server refused the sign-in: {text}") };
     }
     if e.is_permanent() {
@@ -291,5 +295,45 @@ x").unwrap_err();
         assert_eq!(send(&local(1), &creds, "a@example.test", &[], b"x").unwrap_err().kind, SendErrorKind::Rejected);
         let remote = Server { host: "smtp.example.test".into(), port: 25, security: Security::Plain, ..Default::default() };
         assert_eq!(send(&remote, &creds, "a@example.test", &["b@example.test".into()], b"x").unwrap_err().kind, SendErrorKind::Rejected);
+    }
+
+    /// Answers every connection the same way, `reply` to the given command.
+    fn scripted(command: &'static str, reply: &'static str) -> u16 {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let _ = w.write_all(b"220 test\r\n");
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 0 {
+                    let up = line.to_ascii_uppercase();
+                    let answer = if up.starts_with(command) {
+                        reply
+                    } else if up.starts_with("EHLO") {
+                        "250-test\r\n250 AUTH PLAIN"
+                    } else if up.starts_with("AUTH") {
+                        "235 ok"
+                    } else {
+                        "250 ok"
+                    };
+                    let _ = w.write_all(format!("{answer}\r\n").as_bytes());
+                    line.clear();
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn the_code_decides_what_an_error_means() {
+        let creds = Credentials::Password { user: "alice@example.test".into(), password: "pw".into() };
+        let kind = |port| send(&local(port), &creds, "alice@example.test", &["bob@example.test".into()], b"Subject: x\r\n\r\nx\r\n").unwrap_err().kind;
+        assert_eq!(kind(scripted("AUTH", "535 5.7.8 no")), SendErrorKind::Auth);
+        assert_eq!(kind(scripted("AUTH", "454 4.7.0 Temporary authentication failure")), SendErrorKind::Temporary);
+        assert_eq!(kind(scripted("RCPT", "550 5.1.1 no user 535 here, authentication not the matter")), SendErrorKind::Rejected);
+        assert_eq!(kind(scripted("RCPT", "451 4.7.1 greylisted")), SendErrorKind::Temporary);
     }
 }

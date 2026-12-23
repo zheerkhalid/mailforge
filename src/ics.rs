@@ -151,11 +151,11 @@ fn parse_duration(v: &str) -> Option<i64> {
                 have = true;
             }
             'T' => in_time = true,
-            'W' if have => total += n * 7 * 86_400,
-            'D' if have => total += n * 86_400,
-            'H' if have && in_time => total += n * 3600,
-            'M' if have && in_time => total += n * 60,
-            'S' if have && in_time => total += n,
+            'W' if have => total = total.checked_add(n.checked_mul(7 * 86_400)?)?,
+            'D' if have => total = total.checked_add(n.checked_mul(86_400)?)?,
+            'H' if have && in_time => total = total.checked_add(n.checked_mul(3600)?)?,
+            'M' if have && in_time => total = total.checked_add(n.checked_mul(60)?)?,
+            'S' if have && in_time => total = total.checked_add(n)?,
             _ => return None,
         }
         if !c.is_ascii_digit() && !c.eq_ignore_ascii_case(&'T') {
@@ -163,7 +163,8 @@ fn parse_duration(v: &str) -> Option<i64> {
             have = false;
         }
     }
-    Some(if neg { -total } else { total })
+    // Nothing lasts longer than a century; more would leave the calendar.
+    (total <= 100 * 366 * 86_400).then_some(if neg { -total } else { total })
 }
 
 /// `+0100`, `-0530`, `+010000` in seconds.
@@ -495,10 +496,9 @@ fn to_utc(dt: Dt, tzid: Option<&str>, zones: &[VTimezone]) -> i64 {
 
 fn strip_mailto(v: &str) -> String {
     let v = v.trim();
-    if v.len() >= 7 && v[..7].eq_ignore_ascii_case("mailto:") {
-        v[7..].trim().to_string()
-    } else {
-        v.to_string()
+    match v.get(..7) {
+        Some(s) if s.eq_ignore_ascii_case("mailto:") => v[7..].trim().to_string(),
+        _ => v.to_string(),
     }
 }
 
@@ -1000,5 +1000,15 @@ ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=TENTATIVE;RSVP=TRUE\r\n
         let _ = parse_invite("BEGIN:VEVENT\nUID:u\nDTSTART;TZID=X:20261399T999999\nDTEND:2\nDURATION:P\nEND:VCALENDAR");
         let _ = parse_invite("BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Z\nBEGIN:STANDARD\nRRULE:FREQ=YEARLY;BYMONTH=13;BYDAY=9XX\nTZOFFSETTO:+99\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\nUID:u\nDTSTART;TZID=Z:20261208T100000\nEND:VEVENT");
         assert!(parse_invite("BEGIN:VEVENT\nUID:only-uid\nEND:VEVENT").is_some());
+    }
+
+    #[test]
+    fn odd_values_do_not_panic() {
+        assert_eq!(parse_duration("P1DT2H"), Some(93_600));
+        assert_eq!(parse_duration("P99999999999999999W"), None);
+        assert_eq!(parse_duration("P9999999W"), None);
+        // Bytes 0..7 end inside a letter.
+        assert_eq!(strip_mailto("سارا علي"), "سارا علي");
+        assert_eq!(strip_mailto("MAILTO:a@b.test"), "a@b.test");
     }
 }

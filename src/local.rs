@@ -18,6 +18,36 @@ pub fn account(store: &Store) -> Result<Account, String> {
     Ok(a)
 }
 
+/// Saves a folder as an mbox file. The file only appears once it is
+/// complete. Returns how many messages are in it and how many were left out
+/// because only their headers are here.
+pub fn export_mbox(store: &Store, folder: i64, path: &std::path::Path) -> Result<(usize, usize), String> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("part{}", crate::util::random_hex(3)));
+    let write = || -> Result<(usize, usize), String> {
+        let err = |e: std::io::Error| format!("Could not write the file: {e}");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(err)?);
+        let (mut n, mut missing) = (0, 0);
+        for id in store.folder_message_ids(folder) {
+            let Some(s) = store.summary(id) else { continue };
+            match store.raw(id) {
+                Some(raw) => {
+                    crate::import::write_mbox_message(&mut out, &raw, s.date).map_err(err)?;
+                    n += 1;
+                }
+                None => missing += 1,
+            }
+        }
+        out.flush().map_err(err)?;
+        out.into_inner().map_err(|e| err(e.into_error()))?.sync_all().map_err(err)?;
+        std::fs::rename(&tmp, path).map_err(err)?;
+        Ok((n, missing))
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Collects imported messages into local folders under `top`.
 pub struct Importer<'a> {
     store: &'a Store,
@@ -81,6 +111,26 @@ impl<'a> Importer<'a> {
         .is_ok()
     }
 
+    /// Imports every mail folder of a Thunderbird profile, each account
+    /// under its own name. Returns the folders that could not be read.
+    pub fn add_profile(&mut self, dir: &std::path::Path) -> Result<Vec<String>, String> {
+        let mut failed = Vec::new();
+        for f in crate::import::scan_thunderbird_profile(dir)? {
+            let mut path = vec![f.account.clone()];
+            path.extend(f.folder.iter().cloned());
+            let name = path.join("/");
+            let r = if f.maildir {
+                crate::import::read_maildir(&f.path, path, &mut |m| self.add(m))
+            } else {
+                crate::import::read_mbox(&f.path, path, &mut |m| self.add(m))
+            };
+            if let Err(e) = r {
+                failed.push(format!("{name} ({e})"));
+            }
+        }
+        Ok(failed)
+    }
+
     pub fn add(&mut self, m: ImportedMessage) -> Result<(), String> {
         if m.deleted {
             return Ok(());
@@ -142,5 +192,30 @@ mod tests {
         assert_eq!((again.count, again.skipped), (0, 2));
         assert_eq!(s.list(&store::View::Folder(f.id), Default::default(), false, 10).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_is_exported_completely_or_not_at_all() {
+        let s = Store::open_temp("local-export").unwrap();
+        let a = account(&s).unwrap();
+        let f = crate::actions::create_folder(&s, a.id, None, "Box").unwrap();
+        for (uid, full) in [(1, true), (2, true), (3, false)] {
+            let raw = format!("From: a@example.test\r\nSubject: m{uid}\r\nMessage-ID: <{uid}@x>\r\n\r\nFrom here\r\n");
+            s.insert_message(&crate::store::NewMessage { account_id: a.id, folder_id: f, uid, flags: 0, keywords: &[], size: 0, internal_date: 0, modseq: 0, raw: raw.as_bytes(), full }).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("mf-export-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Box.mbox");
+        assert_eq!(export_mbox(&s, f, &path).unwrap(), (2, 1));
+        let mut n = 0;
+        crate::import::read_mbox(&path, vec![], &mut |_| {
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(export_mbox(&s, f, &dir.join("missing").join("x.mbox")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

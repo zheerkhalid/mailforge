@@ -141,7 +141,9 @@ pub(crate) fn signer_text(v: &crate::pgp::Verification, from_email: &str) -> (bo
         // the address in From; anyone can sign a message that claims to be
         // from someone else.
         let from = from_email.trim().to_lowercase();
-        if !from.is_empty() && !who.to_lowercase().contains(&from) {
+        // "notbob@x" must not vouch for "bob@x": the whole address counts.
+        let address = who.rsplit_once('<').map(|(_, a)| a.trim_end_matches('>')).unwrap_or(&who).trim().to_lowercase();
+        if !from.is_empty() && address != from {
             return (false, format!("Signed by {who}, which is not the sender's address ({from_email})"));
         }
         (true, format!("Signed by {who} (signature checked)"))
@@ -487,6 +489,10 @@ impl App {
                 },
                 WebEvent::Key { vk, ctrl, shift, .. } => self.web_key(vk, ctrl, shift),
                 WebEvent::Failed(e) => self.reader.body_error = Some(e),
+                WebEvent::Crashed => {
+                    self.web.crashed(false);
+                    self.reader.dirty = true;
+                }
                 _ => {}
             }
         }
@@ -502,7 +508,8 @@ impl App {
             (0x52, true, true) => self.reply(true),
             (0x4C, true, _) => self.forward(),
             (0x4E, true, _) => self.compose_new(),
-            (0x2E, false, _) => self.do_delete(false),
+            (0x2E, false, false) => self.do_delete(false),
+            (0x2E, false, true) => self.do_delete_permanently(false),
             (0x50, true, _) => self.reader.print(&mut self.web),
             (0x74, _, _) => self.check_mail(),
             (0x1B, _, _) => self.web.reader.view.as_ref().map(|v| v.focus_parent()).unwrap_or(()),
@@ -524,7 +531,13 @@ impl App {
         if self.settings.confirm_links || mismatch.is_some() {
             self.modal = Some(Modal::Link { url, mismatch });
         } else {
-            let _ = crate::sys::open_url(&url);
+            self.open_link(&url);
+        }
+    }
+
+    pub(crate) fn open_link(&mut self, url: &str) {
+        if let Err(e) = crate::sys::open_url(url) {
+            self.error(e);
         }
     }
 
@@ -700,7 +713,6 @@ impl App {
         if n <= 1 {
             return;
         }
-        let offset = crate::sys::local_utc_offset();
         ui.add_space(6.0);
         let label = format!("{}  {n} messages in this conversation", if self.reader.thread_open { Icon::CHEVRON_DOWN.glyph() } else { Icon::CHEVRON_RIGHT.glyph() });
         if ui.add(egui::Button::new(RichText::new(label).color(p.muted).font(regular(13.0))).frame(false)).clicked() {
@@ -717,7 +729,7 @@ impl App {
                 if active || resp.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(6), if active { p.selected } else { p.hover });
                 }
-                let date = crate::util::short_date(m.date, crate::util::now(), offset);
+                let date = crate::util::short_date(m.date, crate::util::now(), crate::sys::utc_offset_at(m.date));
                 ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, &date, regular(12.0), p.faint);
                 let who = Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.top()), egui::pos2(rect.left() + 170.0, rect.bottom()));
                 let bold = !m.seen();
@@ -745,7 +757,7 @@ impl App {
 
     fn message_header(&mut self, ui: &mut Ui, s: &Summary) {
         let p = pal(ui);
-        let offset = crate::sys::local_utc_offset();
+        let offset = crate::sys::utc_offset_at(s.date);
         let (from_name, from_addr, to, cc, trust) = match &self.reader.shown {
             Some(sh) => {
                 let f = sh.outer.from.clone().unwrap_or_default();
@@ -922,7 +934,7 @@ impl App {
                 ui.vertical(|ui| {
                     let title = if inv.method.eq_ignore_ascii_case("CANCEL") { format!("Cancelled: {}", inv.summary) } else { inv.summary.clone() };
                     super::bidi::label(ui, &title, 15.0, true, p.text);
-                    ui.label(RichText::new(crate::ics::describe_time(inv, crate::sys::local_utc_offset())).color(p.muted));
+                    ui.label(RichText::new(crate::ics::describe_time(inv, crate::sys::utc_offset_at(inv.start))).color(p.muted));
                     if !inv.location.is_empty() {
                         ui.label(RichText::new(&inv.location).color(p.muted));
                     }
@@ -985,50 +997,69 @@ impl App {
         let p = pal(ui);
         let Some(sh) = &self.reader.shown else { return };
         let list: Vec<crate::mime::Attachment> = sh.content.listed_attachments().into_iter().cloned().collect();
-        let raw = sh.content_raw.clone();
+        // What was clicked: (attachment, save instead of open).
+        let mut act: Option<(usize, bool)> = None;
+        let mut save_all = false;
         Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt("atts").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for a in &list {
+                    for (i, a) in list.iter().enumerate() {
                         let risky = crate::mime::risky_extension(&a.name) || crate::mime::double_extension(&a.name);
                         let icon = if a.mime.starts_with("image/") { Icon::PICTURE } else if risky { Icon::WARNING } else { Icon::DOCUMENT };
                         let label = format!("{}  {}  ·  {}", icon.glyph(), crate::util::ellipsize(&a.name, 36), crate::util::human_size(a.size as u64));
                         let btn = egui::Button::new(RichText::new(label).color(if risky { p.warn } else { p.text })).corner_radius(CornerRadius::same(8));
                         let r = ui.add(btn).on_hover_text(if risky { "This kind of file can run programs. Open it only if you expected it." } else { "Open · right-click to save" });
                         if r.clicked() {
-                            self.open_attachment(&raw, a, risky);
+                            act = Some((i, false));
                         }
                         r.context_menu(|ui| {
                             self.overlay = true;
                             if ui.button("Open").clicked() {
-                                self.open_attachment(&raw, a, risky);
+                                act = Some((i, false));
                                 ui.close_menu();
                             }
                             if ui.button("Save as…").clicked() {
-                                self.save_attachment(&raw, a);
+                                act = Some((i, true));
                                 ui.close_menu();
                             }
                         });
                     }
                     if list.len() > 1 && ui.add(egui::Button::new(Icon::SAVE.with("Save all…")).frame(false)).clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            let mut n = 0;
-                            for a in &list {
-                                if let Some(bytes) = crate::mime::attachment_bytes(&raw, a.part) {
-                                    let path = unique_path(&dir, &crate::util::safe_file_name(&a.name));
-                                    if crate::sys::write_atomic(&path, &bytes).is_ok() {
-                                        crate::sys::mark_of_the_web(&path);
-                                        n += 1;
-                                    }
-                                }
-                            }
-                            self.toast(format!("Saved {n} files"));
-                        }
+                        save_all = true;
                     }
                 });
             });
         });
+        if act.is_none() && !save_all {
+            return;
+        }
+        let Some(raw) = self.reader.shown.as_ref().map(|s| s.content_raw.clone()) else { return };
+        if let Some((a, save)) = act.and_then(|(i, save)| list.get(i).map(|a| (a, save))) {
+            if save {
+                self.save_attachment(&raw, a);
+            } else {
+                self.open_attachment(&raw, a, crate::mime::risky_extension(&a.name) || crate::mime::double_extension(&a.name));
+            }
+        }
+        if save_all {
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
+            let mut failed = Vec::new();
+            for a in &list {
+                let path = unique_path(&dir, &crate::util::safe_file_name(&a.name));
+                let saved = crate::mime::attachment_bytes(&raw, a.part).is_some_and(|bytes| crate::sys::write_atomic(&path, &bytes).is_ok());
+                if saved {
+                    crate::sys::mark_of_the_web(&path);
+                } else {
+                    failed.push(a.name.clone());
+                }
+            }
+            if failed.is_empty() {
+                self.toast(format!("Saved {} files", list.len()));
+            } else {
+                self.error(format!("{} of {} files could not be saved: {}", failed.len(), list.len(), failed.join(", ")));
+            }
+        }
     }
 
     fn open_attachment(&mut self, raw: &[u8], a: &crate::mime::Attachment, risky: bool) {
@@ -1036,7 +1067,7 @@ impl App {
             self.error("The attachment could not be read.");
             return;
         };
-        let dir = std::env::temp_dir().join("MailForge").join(crate::util::random_hex(6));
+        let dir = opened_dir().join(crate::util::random_hex(6));
         let path = dir.join(crate::util::safe_file_name(&a.name));
         if let Err(e) = crate::sys::write_atomic(&path, &bytes) {
             self.error(format!("Could not save the attachment: {e}"));
@@ -1046,12 +1077,17 @@ impl App {
         if risky {
             self.modal = Some(Modal::Attachment { name: a.name.clone(), path, risky: "This file type can run programs on your computer.".into() });
         } else {
-            let _ = crate::sys::open_file(&path);
+            if let Err(e) = crate::sys::open_file(&path) {
+                self.error(e);
+            }
         }
     }
 
     fn save_attachment(&mut self, raw: &[u8], a: &crate::mime::Attachment) {
-        let Some(bytes) = crate::mime::attachment_bytes(raw, a.part) else { return };
+        let Some(bytes) = crate::mime::attachment_bytes(raw, a.part) else {
+            self.error("The attachment could not be read.");
+            return;
+        };
         if let Some(path) = rfd::FileDialog::new().set_file_name(crate::util::safe_file_name(&a.name)).save_file() {
             match crate::sys::write_atomic(&path, &bytes) {
                 Ok(()) => {
@@ -1191,6 +1227,27 @@ impl App {
     }
 }
 
+/// Where attachments are put to be opened by another program.
+fn opened_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("MailForge")
+}
+
+/// Removes copies of attachments opened more than a day ago. Files another
+/// program still has open stay.
+pub(crate) fn clean_opened_attachments(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86400);
+        if old && e.path().is_dir() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+pub(crate) fn clean_opened_attachments_now() {
+    clean_opened_attachments(&opened_dir());
+}
+
 fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     let mut p = dir.join(name);
     let mut n = 1;
@@ -1304,5 +1361,31 @@ mod tests {
         assert!(ok);
         let bad = Verification { valid: false, ..v };
         assert!(!signer_text(&bad, "mallory@example.test").0);
+    }
+
+    #[test]
+    fn a_similar_address_does_not_vouch_for_the_sender() {
+        let v = Verification { valid: true, signer_key_id: None, signer_fingerprint: None, signer_user: Some("Bob <notbob@example.test>".into()) };
+        assert!(!signer_text(&v, "bob@example.test").0);
+        let v = Verification { valid: true, signer_user: Some("bob@example.test".into()), ..v };
+        assert!(signer_text(&v, "Bob@example.test").0);
+    }
+
+    #[test]
+    fn old_opened_attachments_are_removed() {
+        let dir = std::env::temp_dir().join(format!("mf-opened-{}", crate::util::random_hex(6)));
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        for d in [&old, &new] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("a.txt"), "x").unwrap();
+        }
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS: needed to open a folder.
+        let f = std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(&old).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 86400)).unwrap();
+        drop(f);
+        super::clean_opened_attachments(&dir);
+        assert!(!old.exists() && new.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

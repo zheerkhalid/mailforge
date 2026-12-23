@@ -73,7 +73,8 @@ pub fn list(store: &Store) -> Vec<Entry> {
 
 pub fn find_by_email(store: &Store, email: &str) -> Option<Entry> {
     let id: i64 = store.conn.query_row("SELECT contact_id FROM contact_emails WHERE email=? LIMIT 1", [email.trim().to_lowercase()], |r| r.get(0)).ok()?;
-    list(store).into_iter().find(|e| e.id == id)
+    let (data, source): (String, String) = store.conn.query_row("SELECT data, source FROM contacts WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    Some(Entry { id, contact: serde_json::from_str(&data).ok()?, source })
 }
 
 /// Imports a .vcf or .csv file's text; contacts whose first address is
@@ -84,12 +85,14 @@ pub fn import(store: &Store, text: &str, csv: bool) -> Result<usize, String> {
         return Err("No contacts were found in the file.".into());
     }
     let mut n = 0;
+    store.conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
     for c in cards {
         let existing = c.emails.first().and_then(|e| find_by_email(store, e)).map(|e| e.id).unwrap_or(0);
         if save(store, existing, &c).is_ok() {
             n += 1;
         }
     }
+    store.conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
     Ok(n)
 }
 
@@ -124,6 +127,7 @@ pub fn set_carddav_config(store: &Store, c: Option<&CardDavConfig>, password: &s
         None => {
             let _ = store.conn.execute("DELETE FROM meta WHERE key='carddav'", []);
             store.delete_secret("carddav:password");
+            let _ = store.conn.execute("DELETE FROM contact_emails WHERE contact_id IN (SELECT id FROM contacts WHERE source='carddav')", []);
             let _ = store.conn.execute("DELETE FROM contacts WHERE source='carddav'", []);
         }
     }

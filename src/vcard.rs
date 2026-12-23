@@ -358,10 +358,9 @@ fn decoded_value(cl: &ContentLine) -> String {
 
 fn strip_scheme(v: &str, scheme: &str) -> String {
     let v = v.trim();
-    if v.len() >= scheme.len() && v[..scheme.len()].eq_ignore_ascii_case(scheme) {
-        v[scheme.len()..].trim().to_string()
-    } else {
-        v.to_string()
+    match v.get(..scheme.len()) {
+        Some(s) if s.eq_ignore_ascii_case(scheme) => v[scheme.len()..].trim().to_string(),
+        _ => v.to_string(),
     }
 }
 
@@ -980,5 +979,12 @@ Bob,,Example,,,,,,+1 555 0100,,,\r\n\
         assert_eq!(a2, a);
         assert_eq!(back[1].full_name, "Bob Example");
         assert_eq!(back[1].emails, b.emails);
+    }
+
+    #[test]
+    fn values_in_other_scripts_do_not_panic() {
+        assert_eq!(strip_scheme("٠٧٥٠", "tel:"), "٠٧٥٠");
+        assert_eq!(strip_scheme("aسارا", "tel:"), "aسارا");
+        assert_eq!(strip_scheme("TEL:+1", "tel:"), "+1");
     }
 }
